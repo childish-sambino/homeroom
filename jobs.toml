@@ -2,10 +2,20 @@
 
 [repo]
 label_prefix = "io.github.childish-sambino.homeroom"
+# How `lookout deploy` builds the venv on another machine. The local lookout clone goes in last, over the git copy.
+setup = [
+    "test -x .venv/bin/python || uv venv --managed-python --python 3.12 .venv",
+    "uv pip install --python .venv/bin/python -e .",
+    "uv pip install --python .venv/bin/python -e ../lookout",
+    ".venv/bin/playwright install chromium",
+]
 
 [jobs.duolingo]
 title = "Duolingo check"
 about = "Emails a daily Duolingo check at the configured send time (data/config.json): per kid, new language lessons toward the day's goal, XP, minutes, and streak. The agent runs every 5 minutes; it takes each day's baseline after midnight and sends once, doing nothing in between. A kid whose Keychain token (duolingo-token-<key>) is missing or rejected shows up in the email as needing a new one."
+
+secrets = ["gmail-app-password", "duolingo-token-*"]
+files = ["data/config.json", "data/state.json", "data/history.jsonl"]
 
 [[jobs.duolingo.agents]]
 name = "duolingo"
@@ -16,6 +26,10 @@ log = "data/duolingo.log"
 [jobs.xbox]
 title = "Xbox week"
 about = "Emails a weekly Xbox summary on the configured day and time (data/config.json, the xbox block): per kid, the games played each day and for how long over the previous Saturday through Friday. It reads Microsoft's family page in a headless Chrome on a saved sign-in (data/xbox/chrome-profile); when that sign-in expires the run fails and pushes, and `.venv/bin/homeroom xbox login` signs in again. The agent runs every 15 minutes, launches the browser only once the week is due, and retries a failing week at most once an hour."
+
+secrets = ["gmail-app-password"]
+# The saved sign-in isn't copied: a browser profile only opens on the machine that made it.
+files = ["data/config.json", "data/xbox-state.json"]
 
 [[jobs.xbox.agents]]
 name = "xbox"

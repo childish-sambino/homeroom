@@ -490,6 +490,13 @@ class EmailTest(unittest.TestCase):
         unknown = track(result("A", None))
         self.assertEqual((unknown.count(">?<"), unknown.count(f"background:{kd.PATH_GREEN}")), (4, 0))
 
+    def test_the_token_command_reads_the_clipboard_on_a_mac_and_uses_lookouts_store_elsewhere(self):
+        with mock.patch.object(kd.sys, "platform", "darwin"):
+            self.assertIn('-s duolingo-token-ann -w "$(pbpaste)"', kd.token_hint("ann"))
+        with mock.patch.object(kd.sys, "platform", "linux"), \
+                mock.patch.object(kd.keychain, "store_hint", lambda name: f"store {name}"):
+            self.assertEqual(kd.token_hint("ann"), "store duolingo-token-ann")
+
     def test_the_fix_block_appears_only_for_a_rejected_token_and_holds_the_exact_command(self):
         error = kd.KidError("Duolingo rejected the token", token=True)
         subject, text, html_ = email_for([result("Ann", error=error), result("Ben", error=kd.KidError("down"))], fixer="Pat")

@@ -44,6 +44,7 @@ import http.client
 import json
 import socket
 import ssl
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -68,9 +69,11 @@ OTHER_SUBJECTS = ("chess", "math", "music")  # listed first, in this order, when
 
 
 def token_hint(key):
-    """The command that stores a kid's token from the clipboard. `security -w` with no value prompts, and the prompt
-    truncates at 128 characters, which breaks a JWT."""
-    return f'security add-generic-password -U -a "$USER" -s duolingo-token-{key} -w "$(pbpaste)"'
+    """The command that stores a kid's token. On a Mac it reads the clipboard, since `security -w` with no value
+    prompts and the prompt truncates at 128 characters, which breaks a JWT. Elsewhere it's lookout's own command."""
+    if sys.platform == "darwin":
+        return f'security add-generic-password -U -a "$USER" -s duolingo-token-{key} -w "$(pbpaste)"'
+    return keychain.store_hint(f"duolingo-token-{key}")
 
 
 # ---- Duolingo ----
