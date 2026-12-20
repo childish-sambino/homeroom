@@ -5,6 +5,8 @@ never is) and the retry backoff. Synthetic data only, and nothing touches the ne
 """
 
 import email
+import html
+import re
 import email.policy
 import smtplib
 import unittest
@@ -96,6 +98,17 @@ class SendMailTest(unittest.TestCase):
         with self.assertLogs("lookout.homeroom.retry", "INFO"):
             self.send()
         self.assertEqual((self.smtp.built, self.smtp.sendmails, len(self.naps)), (3, 1, 2))
+
+
+class PageTest(unittest.TestCase):
+    def test_the_headline_is_the_first_visible_text_and_appears_once_so_the_preview_doesnt_repeat_it(self):
+        headline = "Ann played the most this week."
+        page = mail.page_html(headline, "<table><tr><td>Week of Dec 12\u201318</td></tr></table>")
+        body = page[page.index("<body"):]
+        visible = html.unescape(" ".join(re.sub(r"<[^>]+>", " ", body).split()))
+        self.assertTrue(visible.startswith(headline), visible)
+        self.assertEqual(visible.count(headline), 1)
+        self.assertNotIn("display:none", page)
 
 
 class RetryTest(unittest.TestCase):

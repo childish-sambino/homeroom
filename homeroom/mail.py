@@ -31,17 +31,16 @@ def td(style, content, attrs=""):
 
 
 def page_html(headline, body):
-    """The email shell around `body`: the preheader, the verdict line, and the fixed-width wrapper tables. The
-    preheader is Gmail's preview text. The padding after it keeps the body copy out of the preview. The wrapper
-    tables use a fixed layout so the nowrap fix command scrolls inside its box instead of widening the email."""
-    preheader = (f'<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;'
-                 f'opacity:0">{html.escape(headline)}{"&zwnj;&nbsp;" * 40}</div>')
+    """The email shell around `body`: the verdict line and the fixed-width wrapper tables. The verdict is the first
+    text in the body, so mail apps use it as the preview; a hidden preheader repeating it would show twice in Gmail.
+    The wrapper tables use a fixed layout so the nowrap fix command scrolls inside its box instead of widening the
+    email."""
     lead = (f'<div style="font-family:{FONT};font-size:17px;line-height:24px;margin:0 0 16px 0">'
             f"{html.escape(headline)}</div>")
     return (
         '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1"></head>\n'
-        f'<body style="margin:0;padding:0">{preheader}\n'
+        '<body style="margin:0;padding:0">\n'
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
         'style="table-layout:fixed"><tr><td align="left" style="padding:16px">'
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '

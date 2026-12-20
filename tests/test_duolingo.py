@@ -418,13 +418,12 @@ class EmailTest(unittest.TestCase):
                          "Ann’s sign-in expired, so Ann’s lessons can’t be counted. Couldn’t reach Duolingo for Ben, so Ben’s lessons can’t be "
                          "counted. Cy’s lessons can’t be counted today.")
 
-    def test_the_verdict_leads_the_text_and_the_html_and_is_the_hidden_preheader(self):
+    def test_the_verdict_leads_the_text_and_the_html_and_appears_once_so_the_preview_doesnt_repeat_it(self):
         mixed = [result("Ben", 2), result("Ann", error=kd.KidError("x", token=True)), result("Cy", 5)]
         subject, text, html_ = email_for(mixed)
         verdict = "Ben still needs 2 Spanish lessons. Ann’s sign-in expired, so Ann’s lessons can’t be counted."
         self.assertEqual(text.splitlines()[0], verdict)
-        self.assertEqual(html_.count(verdict), 2)  # the preheader and the first visible line
-        self.assertLess(html_.index("display:none"), html_.index(verdict))
+        self.assertEqual(html_.count(verdict), 1)
         everyone = email_for([result("Ann", 4), result("Ben", 6)])
         self.assertEqual(everyone[1].splitlines()[0], "Everyone finished today’s lessons.")
         unchecked = email_for([result("Ann", 4), result("Ben", 5), result("Cy", error=kd.KidError("x"))])
