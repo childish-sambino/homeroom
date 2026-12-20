@@ -197,22 +197,32 @@ class FakeChromium:
 
 
 class BrowserChoiceTest(unittest.TestCase):
-    """A server or Linux on ARM has no Google Chrome, so the job falls back to Playwright's Chromium there, in its
-    "chromium" channel: the default headless shell gets an HTTP/2 reset from Microsoft."""
+    """A server or Linux on ARM has no Google Chrome, so the job uses the system's Chromium there, else Playwright's
+    full Chromium in its "chromium" channel. The default headless shell gets an HTTP/2 reset from Microsoft."""
 
-    def launch_with(self, chrome_installed, platform):
+    def launch_with(self, chrome_installed, platform, system_chromium=False):
         tmp = pathlib.Path(tempfile.mkdtemp())
-        chrome = tmp / "chrome"
+        chrome, system = tmp / "chrome", tmp / "chromium"
         if chrome_installed:
             chrome.write_text("")
+        if system_chromium:
+            system.write_text("")
         playwright = mock.Mock(chromium=FakeChromium())
         with mock.patch.object(kx, "PROFILE", tmp / "profile"), mock.patch.object(kx.sys, "platform", platform), \
-                mock.patch.dict(kx.CHROME_PATHS, {platform: str(chrome)}):
+                mock.patch.dict(kx.CHROME_PATHS, {platform: str(chrome)}), \
+                mock.patch.dict(kx.SYSTEM_CHROMIUM, {platform: str(system)}):
             kx.launch(playwright, headless=True)
-        return playwright.chromium
+        return playwright.chromium, str(system)
 
-    def test_without_chrome_both_launches_use_full_chromium_not_the_headless_shell_and_a_linux_user_agent(self):
-        chromium = self.launch_with(chrome_installed=False, platform="linux")
+    def test_a_server_with_the_system_chromium_uses_it_for_both_launches(self):
+        chromium, system = self.launch_with(chrome_installed=False, platform="linux", system_chromium=True)
+        for launch in (chromium.launches[0], chromium.persistent[0]):
+            self.assertEqual(launch["executable_path"], system)
+            self.assertNotIn("channel", launch)
+        self.assertIn("X11; Linux x86_64", chromium.persistent[0]["user_agent"])
+
+    def test_without_chrome_or_a_system_chromium_both_launches_use_full_chromium_not_the_headless_shell(self):
+        chromium, _ = self.launch_with(chrome_installed=False, platform="linux")
         self.assertEqual(chromium.launches[0]["channel"], "chromium")
         self.assertEqual(chromium.persistent[0]["channel"], "chromium")
         agent = chromium.persistent[0]["user_agent"]
@@ -220,7 +230,7 @@ class BrowserChoiceTest(unittest.TestCase):
         self.assertIn("Chrome/143.0.7499.4 Safari", agent)
 
     def test_an_installed_chrome_is_used_with_a_mac_user_agent_on_a_mac(self):
-        chromium = self.launch_with(chrome_installed=True, platform="darwin")
+        chromium, _ = self.launch_with(chrome_installed=True, platform="darwin", system_chromium=True)
         self.assertEqual(chromium.launches[0]["channel"], "chrome")
         self.assertEqual(chromium.persistent[0]["channel"], "chrome")
         self.assertIn("Macintosh", chromium.persistent[0]["user_agent"])

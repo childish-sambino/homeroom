@@ -74,12 +74,13 @@ FAMILY = "https://account.microsoft.com/family/home"
 # can't read it). Chrome reports the same platform token on every Linux machine, ARM included.
 PLATFORMS = {"darwin": "Macintosh; Intel Mac OS X 10_15_7", "linux": "X11; Linux x86_64"}
 USER_AGENT = "Mozilla/5.0 ({platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{version} Safari/537.36"
-# Where Playwright looks for an installed Google Chrome. Without one (a server, or Linux on ARM, where Google ships
-# none), the job uses Playwright's full Chromium build, installed with `.venv/bin/playwright install chromium`. Its
-# "chromium" channel runs Chrome's own headless mode; Playwright's default headless shell gets the same HTTP/2 reset
-# from Microsoft whatever the user agent says.
+# The browser, first found: Google Chrome where Playwright looks for it, the system's Chromium (Debian's `chromium`
+# package, for a server or Linux on ARM, where Google ships no Chrome), else Playwright's own Chromium build from
+# `.venv/bin/playwright install chromium`. All three run Chrome's own headless mode. Playwright's default headless
+# shell gets an HTTP/2 reset from Microsoft whatever the user agent says, so it's never used.
 CHROME_PATHS = {"darwin": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
                 "linux": "/opt/google/chrome/chrome"}
+SYSTEM_CHROMIUM = {"linux": "/usr/bin/chromium"}
 FALLBACK_VERSION = "159.0.8154.108"
 LOGIN_COMMAND = ".venv/bin/homeroom xbox login"
 EXPORT_COMMAND = ".venv/bin/homeroom xbox export-session"
@@ -400,16 +401,23 @@ def user_agent(version, platform=None):
     return USER_AGENT.format(platform=token, version=version if ok else FALLBACK_VERSION)
 
 
-def chrome_channel(platform=None):
-    """"chrome" when Google Chrome is installed where Playwright looks for it, else "chromium" for Playwright's."""
-    path = CHROME_PATHS.get(platform or sys.platform)
-    return "chrome" if path and pathlib.Path(path).exists() else "chromium"
+def browser_choice(platform=None):
+    """The launch arguments for the browser to use: {"channel": "chrome"} for an installed Google Chrome, else
+    {"executable_path": ...} for the system's Chromium, else {"channel": "chromium"} for Playwright's."""
+    platform = platform or sys.platform
+    chrome = CHROME_PATHS.get(platform)
+    if chrome and pathlib.Path(chrome).exists():
+        return {"channel": "chrome"}
+    system = SYSTEM_CHROMIUM.get(platform)
+    if system and pathlib.Path(system).exists():
+        return {"executable_path": system}
+    return {"channel": "chromium"}
 
 
-def installed_user_agent(playwright, channel):
+def installed_user_agent(playwright, choice):
     """user_agent() for the browser the job launches, read from a throwaway launch."""
     try:
-        browser = playwright.chromium.launch(channel=channel, headless=True, timeout=NAV_TIMEOUT_MS)
+        browser = playwright.chromium.launch(**choice, headless=True, timeout=NAV_TIMEOUT_MS)
         try:
             return user_agent(browser.version)
         finally:
@@ -421,12 +429,12 @@ def installed_user_agent(playwright, channel):
 
 def launch(playwright, headless):
     PROFILE.mkdir(parents=True, exist_ok=True)
-    channel = chrome_channel()
-    if channel == "chromium":
-        log.info("Google Chrome isn't installed, so using Playwright's Chromium")
+    choice = browser_choice()
+    if choice.get("channel") != "chrome":
+        log.info(f"Google Chrome isn't installed, so using {choice.get('executable_path') or 'Playwright’s Chromium'}")
     return playwright.chromium.launch_persistent_context(
-        str(PROFILE), channel=channel, headless=headless, viewport={"width": 1280, "height": 900},
-        user_agent=installed_user_agent(playwright, channel) if headless else None,
+        str(PROFILE), **choice, headless=headless, viewport={"width": 1280, "height": 900},
+        user_agent=installed_user_agent(playwright, choice) if headless else None,
         args=["--disable-blink-features=AutomationControlled"], timeout=NAV_TIMEOUT_MS)
 
 

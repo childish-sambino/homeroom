@@ -7,7 +7,9 @@ setup = [
     "test -x .venv/bin/python || uv venv --managed-python --python 3.12 .venv",
     "uv pip install --python .venv/bin/python -e .",
     "uv pip install --python .venv/bin/python -e ../lookout",
-    ".venv/bin/playwright install chromium",
+    # A server uses the system's Chromium (Debian's `chromium` package) when it has one; Playwright's download is
+    # the fallback, and its server refuses some datacenter addresses.
+    "test -x /usr/bin/chromium || .venv/bin/playwright install chromium",
 ]
 
 [jobs.duolingo]

@@ -36,7 +36,7 @@ lookout runs interval agents only, so each job wakes on a timer (every 5 minutes
 
 - macOS, where the jobs run under launchd and the secrets live in the Keychain, or Linux through `lookout deploy` (systemd user timers, secrets in lookout's private file store).
 - Python 3.10 or later and [uv](https://docs.astral.sh/uv/) (or any way to make a venv).
-- A browser for the Xbox email: Google Chrome if it's installed, otherwise Playwright's Chromium in Chrome's own headless mode (`.venv/bin/playwright install --with-deps chromium`; Google ships no Chrome for Linux on ARM). Playwright's default headless shell doesn't work, because Microsoft resets its connections. The user agent matches the platform the job runs on.
+- A browser for the Xbox email: Google Chrome if it's installed, otherwise the system's Chromium (on Debian, `sudo apt install chromium`; Google ships no Chrome for Linux on ARM), otherwise Playwright's own Chromium (`.venv/bin/playwright install --with-deps chromium`), each in Chrome's own headless mode. Playwright's default headless shell doesn't work, because Microsoft resets its connections. The user agent matches the platform the job runs on.
 - A Gmail account with an app password, to send from.
 - Optional, for the follow-up push: a Pushover account. The push goes through lookout's shared `jobs` app (the `pushover-user` and `pushover-token-jobs` secrets), or through the job's own app when `jobs.toml` sets `push_app`. Without it, every push attempt logs a warning, and a kid who has reached the goal is retried on each 5-minute run until `follow_up_until`.
 - A Microsoft family organizer account, for the Xbox email.
