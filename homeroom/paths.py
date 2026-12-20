@@ -17,6 +17,7 @@ XBOX_STATE = DATA / "xbox-state.json"
 WEEKS = DATA / "xbox"  # one <saturday>.json of each sent week's minutes
 PROFILE = Path(os.environ.get("HOMEROOM_XBOX_PROFILE") or DATA / "xbox/chrome-profile")
 PREVIEW = ROOT / "tmp/email-preview/xbox-weekly.html"
+WEEK_PREVIEW = ROOT / "tmp/email-preview/duolingo-weekly.html"
 
 DUOLINGO_JOB = manifest.job(ROOT, "duolingo")
 DUOLINGO_LOG = DUOLINGO_JOB.agent("duolingo").log

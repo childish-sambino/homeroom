@@ -1,6 +1,6 @@
 # homeroom
 
-Homeroom emails parents two things about their kids' screen time. Each afternoon it sends a Duolingo check for each kid: did they finish the day's new language lessons, and if not, who to nudge. Each Saturday morning it sends an Xbox summary: the games each kid played every day of the past week, and for how long.
+Homeroom emails parents about their kids' screen time. Each afternoon it sends a Duolingo check for each kid: did they finish the day's new language lessons, and if not, who to nudge. Each Saturday morning it sends a weekly Duolingo summary and an Xbox summary: the games each kid played every day of the past week, and for how long. When a kid the afternoon email showed short finishes later, it pushes a note to the parents' phone.
 
 It runs as two background jobs on a Mac or a Linux server, set up with [lookout](https://github.com/childish-sambino/lookout).
 
@@ -9,22 +9,28 @@ It runs as two background jobs on a Mac or a Linux server, set up with [lookout]
 The Duolingo email goes out at the configured time (1:55 PM in the example config). The subject names who to nudge, like `Thu: Nudge Ann, 2 Spanish lessons left`, and the body has:
 
 - A one-line verdict, then a row per kid with a track of dots, one per required lesson.
-- Per kid: language XP, XP in other subjects when there is any, minutes on Duolingo, and the streak.
+- Per kid: language XP, XP in other subjects when there is any, minutes on Duolingo split by subject, and the streak. The split reads like `77 min: Spanish 52, Chess 25`. Time that no XP explains (before a late baseline, or minutes with no XP) is `other`, as in `77 min: Spanish 52, Chess 20, other 5`.
 - A fix block for a kid whose Duolingo sign-in expired, with the steps and the Terminal command to store a new token.
 
-A lesson counts when it moves the kid's progress score for their language course: one for each finished session on a level (a skill, story, or unit review, never a chest), plus one when a level turns legendary. Replaying a finished level or using the practice hub doesn't move it. Passing means at least `required_lessons` new ones since that day's baseline.
+A lesson counts when it moves the kid's progress on their language course: one for each finished session on a level (a skill, story, or unit review, never a chest), plus one when a level turns legendary. Replaying a finished level or using the practice hub doesn't move it. Passing means at least `required_lessons` new ones since that day's baseline. Each baseline keeps every level's finished sessions and state, so the count is made level by level, and `homeroom duolingo lessons` lists which levels moved today.
+
+The weekly Duolingo email goes out on the `weekly` block's day (Saturday at 8:00 AM in the example) and covers the previous Saturday through Friday. It reads the daily rows in `data/history.jsonl`, so it makes no Duolingo requests. It opens with a sentence about the lesson goal, then a summary row per kid (days that met the goal, week time), then a section per kid: lessons for each day, time for each day, the week's time by subject, a day-by-day list, and, when the daily rows have them, words learned, chess games played, and the chess rating at the start and end of the week. A day with no row, or one saved before minutes, words, or chess were recorded, shows "No data".
+
+The follow-up push comes from the 5-minute runs. After the afternoon email, a kid it showed short is watched until `follow_up_until`. When their language XP rises, homeroom counts their lessons again, and the first time they reach the goal it pushes once, like `Ben finished: 6 Spanish lessons`.
 
 The Xbox email goes out on the configured day (Saturday at 8:00 AM in the example) and covers the previous Saturday through Friday. It opens with a sentence naming the most-played game and the biggest day, then a summary row per kid (week total, daily average, top game), then a section per kid with a bar for each day, the games with week totals, and a day-by-day list.
 
-Both emails are HTML with a plain-text part in the same order.
+The emails are HTML with a plain-text part in the same order.
 
 ## How it works
 
-Duolingo has no public API for this, so homeroom calls the same endpoints the website uses, with each kid's `jwt_token` cookie as a bearer token. Each local day's first run takes a baseline snapshot of every kid (the language progress score and each course's XP). At send time it takes a current snapshot and reports the difference. Totals for the day before go to `data/history.jsonl`, one row per kid.
+Duolingo has no public API for this, so homeroom calls the same endpoints the website uses, with each kid's `jwt_token` cookie as a bearer token. Each local day's first run takes a baseline snapshot of every kid (each language level's finished sessions and state, and each course's XP). At send time it takes a current snapshot and reports the difference. Totals for the day before go to `data/history.jsonl`, one row per kid.
+
+Duolingo reports one time total per day for all subjects, with no breakdown. To split it, during `measure_hours` (7 AM to 10 PM by default) each 5-minute run reads each kid's courses, a small request. When a course's XP rose since the last read it also reads the day's time, and shares the new seconds among the courses whose XP rose, by XP share. The email lists the kid's main language course by its title, any other language course by its own, and chess, math, and music by subject. That is about 540 small requests a day for three kids, plus a few more for each reading where XP rose, up from about 15 requests a day. If Duolingo rate-limits the reads, `data/duolingo.log` shows the 429s.
 
 Microsoft has no public API for Xbox play time either. Homeroom drives a headless browser with Playwright, on a sign-in it saved in its own profile, and reads the JSON that account.microsoft.com/family loads for each child's app report. That report is bucketed by UTC day, so homeroom re-buckets its hourly entries into your timezone's local days, daylight saving included. A day counts only when the report covers all of it.
 
-lookout runs interval agents only, so each job wakes on a timer (every 5 minutes for Duolingo, every 15 for Xbox) and decides whether there is anything to do. Most runs exit without touching the network. A Mac that was asleep at send time sends on wake. A failing run retries later without sending twice, and a send that failed after the message may have gone out counts as sent.
+lookout runs interval agents only, so each job wakes on a timer (every 5 minutes for Duolingo, every 15 for Xbox) and decides whether there is anything to do. Outside `measure_hours` most Duolingo runs exit without touching the network, and the Xbox job doesn't between its sends. The weekly Duolingo email is a second step of the Duolingo run, after the day's rollover has written Friday's row. A Mac that was asleep at send time sends on wake. A failing run retries later without sending twice, and a send that failed after the message may have gone out counts as sent.
 
 ## Requirements
 
@@ -32,6 +38,7 @@ lookout runs interval agents only, so each job wakes on a timer (every 5 minutes
 - Python 3.10 or later and [uv](https://docs.astral.sh/uv/) (or any way to make a venv).
 - A browser for the Xbox email: Google Chrome if it's installed, otherwise Playwright's Chromium in Chrome's own headless mode (`.venv/bin/playwright install --with-deps chromium`; Google ships no Chrome for Linux on ARM). Playwright's default headless shell doesn't work, because Microsoft resets its connections. The user agent matches the platform the job runs on.
 - A Gmail account with an app password, to send from.
+- Optional, for the follow-up push: a Pushover account. The push goes through lookout's shared `jobs` app (the `pushover-user` and `pushover-token-jobs` secrets), or through the job's own app when `jobs.toml` sets `push_app`. Without it, every push attempt logs a warning, and a kid who has reached the goal is retried on each 5-minute run until `follow_up_until`.
 - A Microsoft family organizer account, for the Xbox email.
 
 ## Setup
@@ -48,7 +55,7 @@ If you work on lookout too, install your clone over the pinned copy afterward: `
 
 Everything private goes in `data/` in the clone (gitignored). The scheduled jobs always use that folder: launchd doesn't pass your shell's environment, and `jobs.toml` fixes the log paths there.
 
-1. **Config.** Copy `config.example.json` to `data/config.json` and fill it in. Each kid has a `name`, a `key` (a short lowercase word, used in the Keychain item name), and a `language_course` (a Duolingo course id like `DUOLINGO_ES_EN`). Add `xbox_name` to a kid whose Microsoft first name differs from `name`. `fixer` is the first name of the parent who runs the token command and is optional. The `xbox` block holds the Xbox recipients and the day and time to send.
+1. **Config.** Copy `config.example.json` to `data/config.json` and fill it in. Each kid has a `name`, a `key` (a short lowercase word, used in the Keychain item name), and a `language_course` (a Duolingo course id like `DUOLINGO_ES_EN`). Add `xbox_name` to a kid whose Microsoft first name differs from `name`. `fixer` is the first name of the parent who runs the token command and is optional. The `xbox` block holds the Xbox recipients and the day and time to send. `measure_hours` (two `HH:MM` times) is when the runs read the kids' courses to split minutes by subject, `follow_up_until` (`HH:MM`) is when the follow-up push stops watching, and the `weekly` block (`send_day`, `send_at`) turns on the weekly Duolingo email, which goes to `to`. Leave out `follow_up_until` for no pushes and `weekly` for no weekly email.
 2. **Each kid's Duolingo token.** Sign in to duolingo.com as the kid in an Incognito window, open DevTools, then Application, then Cookies, and copy the value of `jwt_token`. Store it from the clipboard:
    ```sh
    security add-generic-password -U -a "$USER" -s duolingo-token-<key> -w "$(pbpaste)"
@@ -63,11 +70,13 @@ Everything private goes in `data/` in the clone (gitignored). The scheduled jobs
    .venv/bin/homeroom xbox login
    ```
    A browser window opens. Sign in as the family organizer, tick "Stay signed in", wait for the family page, and press Return in the terminal. The sign-in lives in `data/xbox/chrome-profile`. When it expires, the Xbox run fails, pushes once a day, and names this command.
-5. **Preview both emails** before installing anything:
+5. **Preview the emails** before installing anything:
    ```sh
    .venv/bin/homeroom duolingo --dry-run
+   .venv/bin/homeroom duolingo week --dry-run
    .venv/bin/homeroom xbox --dry-run
    ```
+   The weekly Duolingo preview writes `tmp/email-preview/duolingo-weekly.html`. The first week is mostly "No data" until the daily job has run for a week.
 6. **Install the jobs:**
    ```sh
    .venv/bin/lookout install duolingo
@@ -89,7 +98,7 @@ The first saves the profile's Microsoft cookies as the `xbox-session` secret, an
 ## Commands
 
 ```sh
-homeroom duolingo [--dry-run] [--now]
+homeroom duolingo [week|lessons] [--dry-run] [--now]
 homeroom xbox [--dry-run] [--now]
 homeroom xbox login
 homeroom xbox export-session
@@ -100,8 +109,10 @@ homeroom xbox fetch
 
 | Flag | Effect |
 | --- | --- |
-| `--dry-run` | Fetch and print the subject and plain-text part at any time. Send nothing and save no state. The Xbox dry run also writes the HTML to `tmp/email-preview/xbox-weekly.html`. |
-| `--now` | Send now, whatever the time or whether it already went. It doesn't use up the scheduled send. For Xbox it sends the latest Saturday's week. |
+| `--dry-run` | Fetch and print the subject and plain-text part at any time. Send nothing and save no state. The weekly dry runs also write the HTML to `tmp/email-preview/duolingo-weekly.html` and `xbox-weekly.html`. |
+| `--now` | Send now, whatever the time or whether it already went. It doesn't use up the scheduled send. For `duolingo week` and Xbox it sends the latest Saturday's week. |
+| `duolingo week` | Preview or send the weekly Duolingo email. Needs `--dry-run` or `--now`. |
+| `duolingo lessons` | List the lessons counted so far today for each kid, level by level. Sends and saves nothing. |
 | `xbox login` | Open the browser to sign in to Microsoft. |
 | `xbox export-session` | Save the sign-in's Microsoft cookies as the `xbox-session` secret, for a server. |
 | `xbox fetch` | Print each kid's minutes per day and game as JSON. |
@@ -113,7 +124,8 @@ All in `data/`:
 | File | What |
 | --- | --- |
 | `config.json` | Your settings. |
-| `state.json`, `history.jsonl` | Duolingo's day baseline and send record, and one row per kid per day. |
+| `state.json` | Duolingo's day baseline and send record, the day's running minutes split, the follow-ups and whether each pushed, and which weekly emails went out. |
+| `history.jsonl` | One row per kid per day: `date`, `kid`, `new_lessons`, `xp_by_course`, `xp_by_subject`, `partial`, and, from the day the split went in, `levels` (the levels that moved), `minutes`, `minutes_by_course` (minutes by course id, with `other` for time no XP explains) and `course_info` (each of those courses' subject and title), `words_total` (null when unknown), and `chess` (rating and lifetime record). Minutes are left out of a row when the day's total couldn't be read. |
 | `xbox-state.json`, `xbox/<saturday>.json` | Which Xbox weeks went out, and each sent week's minutes. |
 | `xbox/chrome-profile/` | The saved Microsoft sign-in, and on a server which `xbox-session` export it last loaded. |
 | `duolingo.log`, `xbox.log` | The job logs. |
@@ -132,6 +144,8 @@ The tests use synthetic data and touch no network, Keychain, or browser. They ru
 
 ## Caveats
 
+- The minutes split is by XP share, so it is an estimate when two subjects gain XP in the same 5-minute reading. Duolingo has no per-subject time anywhere.
+- Words learned only count while the configured course is the kid's active course. A kid who switches courses shows words as unknown until they switch back.
 - Both data sources are unofficial. Duolingo's endpoints and Microsoft's family page can change without notice, and either job can break when they do.
 - `xbox export-session` on a Mac hands the sign-in to `security` on the command line, so for the moment that runs, `ps` shows it to any account on the Mac. The Duolingo token commands above do the same.
 

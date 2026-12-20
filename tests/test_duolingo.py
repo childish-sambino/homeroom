@@ -5,7 +5,9 @@ the Keychain.
     python -m unittest discover -s tests -p 'test_duolingo.py' -v
 """
 
+import base64
 import contextlib
+import copy
 import datetime
 import email.message
 import io
@@ -20,6 +22,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 from homeroom import duolingo as kd
+from homeroom import duolingo_week
 
 TZ = ZoneInfo("America/Chicago")
 
@@ -28,8 +31,8 @@ def at(hour, minute=0, day=18):
     return datetime.datetime(2026, 12, day, hour, minute, tzinfo=TZ)
 
 
-def level(type_="skill", state="passed", done=1, total=1):
-    return {"type": type_, "state": state, "finishedSessions": done, "totalSessions": total}
+def level(type_="skill", state="passed", done=1, total=1, **extra):
+    return {"type": type_, "state": state, "finishedSessions": done, "totalSessions": total, **extra}
 
 
 def realistic_course():
@@ -41,11 +44,16 @@ def realistic_course():
         for u in range(10):
             state = "passed" if s < 2 else ("active" if (s, u) == (2, 0) else "locked")
             passed = state == "passed"
-            units.append({"levels": [level("skill", state, 3 if passed else 0, 3) for _ in range(3)]
-                          + [level("story", state, int(passed), 1),
-                             level("practice", state, int(passed), 1),
-                             level("chest", state, int(passed), 1),
-                             level("unit_review", state, int(passed), 1)]})
+            levels = ([level("skill", state, 3 if passed else 0, 3) for _ in range(3)]
+                      + [level("story", state, int(passed), 1),
+                         level("practice", state, int(passed), 1),
+                         level("chest", state, int(passed), 1),
+                         level("unit_review", state, int(passed), 1)])
+            for i, each in enumerate(levels):
+                each.update(id=f"s{s}u{u}l{i}", debugName=f"Unit {10 * s + u + 1}, {each['type']} {i + 1}")
+                if each["type"] in ("skill", "story", "practice"):
+                    each["pathLevelMetadata"] = {"skillId": f"skill-{s}-{u}"}
+            units.append({"levels": levels})
         sections.append({"units": units})
     return {"pathSectioned": sections}
 
@@ -105,22 +113,49 @@ CFG = {"timezone": "America/Chicago", "send_at": "13:55", "required_lessons": 4,
 
 
 class FakeServices:
-    """Snapshots by kid key (or a KidError to raise); counts fetches and records sends."""
+    """Snapshots by kid key (or a KidError to raise); counts fetches, course reads, and day summaries, and records
+    sends and pushes."""
 
     def __init__(self, snaps):
         self.snaps = snaps
         self.fetches = 0
+        self.reads = 0
+        self.summaries = {}
+        self.seconds = {}
         self.sent = []
+        self.pushes = []
+        self.push_ok = True
+        self.fail_snapshots = set()  # kids whose full snapshot fails while their courses read still works
 
     def snapshot(self, kid):
         self.fetches += 1
+        if kid["key"] in self.fail_snapshots:
+            raise kd.KidError("Duolingo answered HTTP 500")
         value = self.snaps[kid["key"]]
         if isinstance(value, Exception):
             raise value
         return dict(value)
 
+    def courses(self, kid):
+        self.reads += 1
+        value = self.snaps[kid["key"]]
+        if isinstance(value, Exception):
+            raise value
+        return copy.deepcopy(value["courses"])
+
     def day_summary(self, kid, day):
-        return {"xp": 90, "seconds": 20 * 60}
+        self.summaries[kid["key"]] = self.summaries.get(kid["key"], 0) + 1
+        return {"xp": 90, "seconds": self.seconds.get(kid["key"], 20 * 60)}
+
+    def chess(self, kid):
+        return {"elo": 600, "wins": 3, "losses": 2, "draws": 1}
+
+    def words_total(self, kid, query):
+        return 50
+
+    def push(self, title, message):
+        self.pushes.append((title, message))
+        return self.push_ok
 
     def send(self, subject, text, html_body):
         self.sent.append((subject, text))
@@ -170,17 +205,56 @@ class TickTest(unittest.TestCase):
         self.assertEqual(baseline["kids"]["ann"]["score"], 106)
         self.assertNotIn("cy", baseline["kids"])
 
+    def test_an_odd_answer_from_an_optional_call_leaves_that_field_unknown_and_the_day_goes_on(self):
+        self.day_one()
+        svc = FakeServices({k: snap(100) for k in ("ann", "ben", "cy")})
+        svc.chess = mock.Mock(side_effect=ValueError("odd shape"))
+        svc.words_total = mock.Mock(side_effect=AttributeError("no pagination"))
+        with self.assertLogs("lookout.homeroom.duolingo", "WARNING") as logs:
+            self.run_tick(at(0, 4, day=19), svc)
+        self.assertTrue(any("chess for 2026-12-18: ValueError: odd shape" in line for line in logs.output))
+        self.assertTrue(any("words for 2026-12-18: AttributeError" in line for line in logs.output))
+        rows = [json.loads(line) for line in self.paths[1].read_text().splitlines()]
+        self.assertEqual([r["kid"] for r in rows], ["ann", "ben", "cy"])
+        self.assertEqual((rows[0]["words_total"], "chess" in rows[0], rows[0]["minutes"]), (None, False, 20))
+        self.assertEqual(self.state()["baseline"]["date"], "2026-12-19")
+        self.run_tick(at(13, 55, day=19), svc)
+        self.assertEqual(len(svc.sent), 1)
+
+    def test_a_day_whose_total_time_could_not_be_read_has_no_minutes_rather_than_zero(self):
+        self.day_one()
+        svc = everyone(100)
+        svc.day_summary = mock.Mock(side_effect=kd.KidError("Duolingo answered HTTP 500"))
+        with self.assertLogs("lookout.homeroom.duolingo", "WARNING"):
+            self.run_tick(at(0, 4, day=19), svc)
+        rows = [json.loads(line) for line in self.paths[1].read_text().splitlines()]
+        self.assertEqual(len(rows), 3)
+        self.assertFalse([r for r in rows if "minutes" in r or "minutes_by_course" in r])
+
+    def test_a_rollover_row_lists_the_levels_that_moved(self):
+        self.run_tick(at(0, 5), FakeServices({k: course_snap(realistic_course()) for k in ("ann", "ben", "cy")}))
+        self.run_tick(at(0, 4, day=19), FakeServices({k: course_snap(busy_course()) for k in ("ann", "ben", "cy")}))
+        ann = json.loads(self.paths[1].read_text().splitlines()[0])
+        self.assertEqual(ann["new_lessons"], 4)
+        self.assertEqual(ann["levels"], [
+            {"name": "Unit 4, story 4", "type": "story", "sessions": 0, "legendary": True},
+            {"name": "Unit 21, skill 1", "type": "skill", "sessions": 2, "legendary": False},
+            {"name": "Unit 22, story 4", "type": "story", "sessions": 1, "legendary": False}])
+
     def test_a_baseline_after_half_past_midnight_is_late(self):
         self.run_tick(at(7, 10, day=18), everyone(100))
         self.assertTrue(kd.is_late(self.state()["baseline"]["kids"]["ann"], "2026-12-18", TZ))
         self.assertFalse(kd.is_late(snap(1, taken=at(0, 30)), "2026-12-18", TZ))
 
-    def test_idle_runs_make_no_network_calls(self):
+    def test_idle_runs_read_only_the_small_courses_call_and_nothing_outside_measure_hours(self):
         self.day_one()
-        svc = FakeServices({})
+        svc = everyone(100)
+        self.assertIsNone(self.run_tick(at(6, 0), svc))
+        self.assertEqual((svc.reads, svc.fetches), (0, 0))
         self.assertIsNone(self.run_tick(at(9, 0), svc))
+        self.assertEqual((svc.reads, svc.fetches, svc.summaries), (3, 0, {}))  # no XP rose, so no time reads either
         self.assertIsNone(self.run_tick(at(13, 54), svc))
-        self.assertEqual(svc.fetches, 0)
+        self.assertEqual((svc.reads, svc.fetches, svc.summaries), (6, 0, {}))
 
     def test_sends_once_after_send_at_and_not_again(self):
         self.day_one()
@@ -565,6 +639,536 @@ class OnceTest(unittest.TestCase):
         for err in (urllib.error.URLError("down"), ssl.SSLError("read failed"), TimeoutError()):
             with self.assertRaises(kd.Transient):
                 self.once(err)
+
+
+
+USER = {"streak": 3, "courses": [{"id": "LANG", "subject": "language", "xp": 1000, "title": "Spanish"},
+                                 {"id": "CHESS", "subject": "chess", "xp": 200, "title": "Chess"}]}
+
+
+def course_snap(course, taken=None):
+    """A snapshot built from a path the way the API client builds it, so it carries levels and names."""
+    return dict(kd.build_snapshot(USER, course, "LANG"), at=(taken or at(0, 5)).isoformat())
+
+
+def busy_course():
+    """realistic_course() after a day's lessons: the first skill of the active unit from 0 to 2 sessions, a passed
+    story in section 0 turned legendary, a passed 3/3 skill replayed, the active unit's chest at 1 session, and the
+    next unit's locked story passed 1/1. Four lessons in all."""
+    course = realistic_course()
+    sections = course["pathSectioned"]
+    sections[2]["units"][0]["levels"][0]["finishedSessions"] = 2
+    sections[0]["units"][3]["levels"][3]["state"] = "legendary"
+    sections[1]["units"][4]["levels"][0]["finishedSessions"] = 3
+    sections[2]["units"][0]["levels"][5]["finishedSessions"] = 1
+    story = sections[2]["units"][1]["levels"][3]
+    story.update(state="passed", finishedSessions=1)
+    return course
+
+
+class LevelCountTest(unittest.TestCase):
+    def test_a_day_of_lessons_is_counted_level_by_level_and_matches_the_score(self):
+        base, current = course_snap(realistic_course()), course_snap(busy_course())
+        total, moved = kd.count_lessons(base, current)
+        self.assertEqual(total, 4)
+        self.assertEqual(moved, [
+            {"name": "Unit 4, story 4", "type": "story", "sessions": 0, "legendary": True},
+            {"name": "Unit 21, skill 1", "type": "skill", "sessions": 2, "legendary": False},
+            {"name": "Unit 22, story 4", "type": "story", "sessions": 1, "legendary": False}])
+        self.assertEqual(current["score"] - base["score"], total)
+
+    def test_levels_without_progress_are_not_kept_and_chests_never_are(self):
+        levels, names = kd.level_progress(realistic_course())
+        self.assertEqual(levels["s0u0l0"], [3, "passed"])
+        self.assertNotIn("s2u0l0", levels)  # an active skill with no sessions yet
+        self.assertFalse([k for k in levels if k.endswith("l5")])  # the chests
+        self.assertEqual(names["s0u0l0"], ["Unit 1, skill 1", "skill"])
+        self.assertEqual(kd.level_progress({"pathSectioned": [{"units": [{"levels": [level("skill", "passed", 1, 1)]}]}]}),
+                         ({"0.0.0": [1, "passed"]}, {"0.0.0": ["an unnamed level", "skill"]}))
+
+    def test_a_baseline_from_before_levels_were_saved_counts_by_the_score_difference(self):
+        base, current = course_snap(realistic_course()), course_snap(busy_course())
+        old = {k: v for k, v in base.items() if k != "levels"}
+        self.assertEqual(kd.count_lessons(old, current), (4, None))
+        self.assertEqual(kd.count_lessons(base, {k: v for k, v in current.items() if k != "levels"}), (4, None))
+
+    def test_the_skills_with_progress_are_summed_for_the_learned_words_request(self):
+        course = realistic_course()
+        course["pathSectioned"][0]["units"][0]["levels"][5]["pathLevelMetadata"] = {"skillId": "from-a-chest"}
+        course["pathSectioned"][0]["units"][0]["levels"][6]["pathLevelClientData"] = {"skillIds": ["from-a-review"]}
+        practice = course["pathSectioned"][1]["units"][0]["levels"][4]
+        practice.pop("pathLevelMetadata")
+        practice["pathLevelClientData"] = {"skillIds": ["extra-1", "extra-2"]}
+        skills = kd.progressed_skills(course)
+        self.assertEqual(len(skills), 20 + 2)  # twenty passed units, plus the two skills a practice level lists
+        self.assertEqual(skills[0], {"finishedLevels": 5, "finishedSessions": 11, "skillId": {"id": "skill-0-0"}})
+        ids = [e["skillId"]["id"] for e in skills]
+        self.assertNotIn("from-a-chest", ids)
+        self.assertNotIn("from-a-review", ids)
+        self.assertNotIn("skill-2-0", ids)  # the active unit has no finished session yet
+        self.assertEqual(kd.build_snapshot(USER, course, "LANG")["lexeme_query"]["skills"], skills)
+
+
+class StoredSnapshotTest(unittest.TestCase):
+    def test_a_baseline_keeps_the_levels_but_not_the_names_or_the_words_query(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = (pathlib.Path(tmp) / "state.json", pathlib.Path(tmp) / "history.jsonl")
+            kd.tick(CFG, paths, at(0, 5), FakeServices({k: course_snap(realistic_course()) for k in ("ann", "ben", "cy")}))
+            kid = json.loads(paths[0].read_text())["baseline"]["kids"]["ann"]
+        self.assertIn("levels", kid)
+        self.assertNotIn("names", kid)
+        self.assertNotIn("lexeme_query", kid)
+        self.assertEqual(kd.stored({"score": 1, "names": {}, "lexeme_query": {}}), {"score": 1})
+
+
+def lang_courses(language, chess=200):
+    return {"LANG": {"subject": "language", "xp": language, "title": "Spanish"},
+            "CHESS": {"subject": "chess", "xp": chess, "title": "Chess"}}
+
+
+class MeasureTest(unittest.TestCase):
+    def start(self, seconds=600):
+        return {"xp": {"LANG": 1000, "CHESS": 200}, "seconds": seconds, "by_course": {}, "settle": None}
+
+    def test_two_subjects_in_one_reading_share_the_new_seconds_by_xp_and_time_that_posts_late_follows_them(self):
+        m = self.start()
+        kd.advance(m, lang_courses(1060, 220), 1400)
+        self.assertEqual((m["by_course"], m["seconds"]), ({"LANG": 600, "CHESS": 200}, 1400))
+        self.assertEqual(m["settle"], {"LANG": 60, "CHESS": 20})
+        kd.advance(m, lang_courses(1060, 220), 1500)  # no XP, but time posted late: shared like the last reading
+        self.assertEqual((m["by_course"], m["settle"]), ({"LANG": 675, "CHESS": 225}, None))
+        kd.advance(m, lang_courses(1060, 220), 1550)  # nothing explains these seconds
+        self.assertEqual((m["by_course"], m["seconds"]), ({"LANG": 675, "CHESS": 225}, 1550))
+        self.assertEqual(kd.minute_parts(1550, m["by_course"]), (26, {"LANG": 11, "CHESS": 4, "other": 11}))
+
+    def test_a_measure_that_starts_unknown_attributes_nothing_on_its_first_reading(self):
+        m = self.start(seconds=None)
+        kd.advance(m, lang_courses(1060), 900)
+        self.assertEqual((m["by_course"], m["seconds"], m["settle"]), ({}, 900, None))
+        kd.advance(m, lang_courses(1090), 1100)
+        self.assertEqual(m["by_course"], {"LANG": 200})
+
+    def test_the_time_a_course_the_baseline_lacked_earns_counts_whole(self):
+        m = self.start(seconds=0)
+        m["xp"].pop("CHESS")
+        kd.advance(m, lang_courses(1000, 230), 300)
+        self.assertEqual(m["by_course"], {"CHESS": 300})
+
+    def test_apportion_adds_up_to_the_total_with_the_leftover_going_to_the_largest_fraction(self):
+        self.assertEqual(kd.apportion(7, {"a": 1, "b": 1}), {"a": 4, "b": 3})
+        self.assertEqual(kd.apportion(27, {"language": 1200, "chess": 400}), {"language": 20, "chess": 7})
+        self.assertEqual(kd.apportion(10, {"a": 3, "b": 0, "c": -2}), {"a": 10})
+        self.assertEqual((kd.apportion(0, {"a": 1}), kd.apportion(5, {})), ({}, {}))
+        for total in range(1, 60):
+            self.assertEqual(sum(kd.apportion(total, {"a": 5, "b": 3, "c": 1, "d": 1}).values()), total)
+
+    def test_each_course_is_listed_under_its_own_name_and_only_the_main_language_uses_the_kids_title(self):
+        courses = {"ES": {"subject": "language", "title": "Spanish"}, "JA": {"subject": "language", "title": "Japa\nnese"},
+                   "CH": {"subject": "chess", "title": "Chess"}, "MA": {"subject": "math", "title": "Math"},
+                   "MA2": {"subject": "math", "title": "More math"}}
+        parts = kd.group_parts({"ES": 30, "JA": 10, "CH": 20, "MA": 3, "MA2": 2, "other": 4, "GONE": 2}, courses, "ES")
+        self.assertEqual(parts, {"language": 30, "language:Japa nese": 10, "chess": 20, "math": 5, "other": 6})
+        self.assertEqual(kd.minutes_line(71, parts, "Spanish"), "71 min: Spanish 30, Japa nese 10, Chess 20, Math 5, other 6")
+        self.assertEqual(kd.part_label("language:French", "Spanish"), "French")
+
+    def test_a_history_rows_minutes_group_the_same_way_and_a_row_from_before_per_course_still_reads(self):
+        row = {"minutes_by_course": {"ES": 30, "CH": 20},
+               "course_info": {"ES": {"subject": "language", "title": "Spanish"}, "CH": {"subject": "chess", "title": "Chess"}}}
+        self.assertEqual(kd.row_parts(row, "ES"), {"language": 30, "chess": 20})
+        self.assertEqual(kd.row_parts(row, "JA"), {"language:Spanish": 30, "chess": 20})
+        self.assertEqual(kd.row_parts({"minutes_by_subject": {"language": 5, "other": 1}}, "ES"), {"language": 5, "other": 1})
+        self.assertIsNone(kd.row_parts({}, "ES"))
+
+    def test_the_minutes_line_names_the_subjects_in_order_and_puts_what_nobody_claimed_last(self):
+        self.assertEqual(kd.minutes_line(77, {"chess": 25, "language": 52}, "Spanish"), "77 min: Spanish 52, Chess 25")
+        self.assertEqual(kd.minutes_line(75, {"other": 5, "music": 5, "chess": 20, "language": 50}, None),
+                         "75 min: Language 50, Chess 20, Music 5, other 5")
+        self.assertEqual(kd.minutes_line(60, {"language": 60}, "Spanish"), "60 min, all Spanish")
+        self.assertEqual(kd.minutes_line(20, {"other": 20}, "Spanish"), "20 min")
+        self.assertEqual(kd.minutes_line(0, {}, "Spanish"), "0 min")
+        self.assertEqual(kd.minutes_line(9, None, "Spanish"), "9 min")
+
+    def test_measure_hours_default_to_seven_to_ten_and_follow_the_config(self):
+        self.assertTrue(kd.in_measure_hours({}, at(7, 0)))
+        self.assertFalse(kd.in_measure_hours({}, at(6, 59)))
+        self.assertFalse(kd.in_measure_hours({}, at(22, 0)))
+        self.assertTrue(kd.in_measure_hours({"measure_hours": ["06:00", "23:00"]}, at(22, 30)))
+
+
+class DayServices(FakeServices):
+    """Ann's day follows a list of checkpoints, by the time of the run. Ben and Cy never move, and their time reads 0."""
+    POINTS = ([(at(0, 0), 1000, 200, 0)]
+              + [(at(15, 5 * i), 1015 + 15 * i, 200, 300 * (i + 1)) for i in range(4)]
+              + [(at(16, 5 * i), 1060, 220 + 20 * i, 1500 + 300 * i) for i in range(6)]
+              + [(at(17, 0), 1070, 350, 3400)])
+
+    def __init__(self):
+        super().__init__({})
+        self.now = at(0, 0)
+
+    def checkpoint(self, moment):
+        return [p for p in self.POINTS if p[0] <= moment][-1]
+
+    def snap_for(self, kid):
+        if kid["key"] != "ann":
+            return snap(100)
+        _, language, chess, _ = self.checkpoint(self.now)
+        return snap(100, xp={"LANG": language, "CHESS": chess}, taken=self.now)
+
+    @property
+    def snaps(self):
+        return {k["key"]: self.snap_for(k) for k in CFG["kids"]}
+
+    @snaps.setter
+    def snaps(self, value):
+        pass
+
+    def day_summary(self, kid, day):
+        self.summaries[kid["key"]] = self.summaries.get(kid["key"], 0) + 1
+        if kid["key"] != "ann":
+            return {"xp": 0, "seconds": 0}
+        moment = self.now if day == self.now.date().isoformat() else self.POINTS[-1][0]
+        return {"xp": 90, "seconds": self.checkpoint(moment)[3]}
+
+
+class WholeDayTest(unittest.TestCase):
+    def test_a_day_of_five_minute_runs_splits_the_minutes_and_costs_the_requests_the_plan_counted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = (pathlib.Path(tmp) / "state.json", pathlib.Path(tmp) / "history.jsonl")
+            svc, moment = DayServices(), at(0, 5)
+            while moment <= at(0, 5, day=19):
+                svc.now = moment
+                kd.tick(CFG, paths, moment, svc)
+                moment += datetime.timedelta(minutes=5)
+            rows = {r["kid"]: r for r in map(json.loads, paths[1].read_text().splitlines()) if r["date"] == "2026-12-18"}
+        self.assertEqual(len(svc.sent), 1)
+        self.assertEqual(svc.fetches, 9)  # the two rollovers and the send, three kids each
+        self.assertEqual(svc.reads, 3 * 179)  # every in-window run but the send's
+        self.assertEqual(svc.summaries["ann"], 14 + 1 + 1)  # 11 XP rises, 3 settles, the send, the rollover
+        self.assertEqual((rows["ann"]["minutes"], rows["ann"]["minutes_by_course"]), (57, {"LANG": 22, "CHESS": 35}))
+        self.assertEqual(rows["ann"]["course_info"], {"LANG": {"subject": "language", "title": "Spanish"},
+                                                      "CHESS": {"subject": "chess", "title": "Chess"}})
+        self.assertEqual((rows["ben"]["minutes"], rows["ben"]["minutes_by_course"]), (0, {}))
+        self.assertEqual(rows["ann"]["words_total"], 50)
+        self.assertEqual(rows["ann"]["chess"], {"elo": 600, "wins": 3, "losses": 2, "draws": 1})
+        self.assertEqual(rows["ann"]["new_lessons"], 0)
+        self.assertNotIn("levels", rows["ann"])  # this day's snapshots carry no per-level progress
+
+
+class MinutesLineEmailTest(unittest.TestCase):
+    KID = {"name": "Ann", "key": "ann", "language_course": "LANG"}
+
+    def line(self, seconds, by_course):
+        r = kd.kid_result(self.KID, snap(100), snap(104), {"xp": 90, "seconds": seconds}, TZ, "2026-12-18",
+                          measured={"by_course": by_course})
+        return [line for line in kd.build_email([r], 4, DAY)[1].splitlines() if "On Duolingo" in line]
+
+    def test_the_daily_email_splits_the_minutes_by_subject(self):
+        self.assertEqual(self.line(4620, {"LANG": 3120, "CHESS": 1500}), ["  On Duolingo: 77 min: Spanish 52, Chess 25"])
+
+    def test_a_second_language_course_is_named_by_its_own_title(self):
+        current = snap(104)
+        current["courses"]["JA"] = {"subject": "language", "xp": 10, "title": "Japanese"}
+        r = kd.kid_result(self.KID, snap(100), current, {"xp": 90, "seconds": 4200}, TZ, "2026-12-18",
+                          measured={"by_course": {"LANG": 1800, "JA": 600, "CHESS": 1200, "MATH": 600}})
+        self.assertEqual(r["parts"], {"language": 30, "language:Japanese": 10, "chess": 20, "math": 10})
+        self.assertIn("  On Duolingo: 70 min: Spanish 30, Japanese 10, Chess 20, Math 10\n", kd.build_email([r], 4, DAY)[1])
+
+    def test_time_nobody_claimed_shows_as_other_and_one_subject_reads_all_of_it(self):
+        self.assertEqual(self.line(4500, {"LANG": 3000, "CHESS": 1200}), ["  On Duolingo: 75 min: Spanish 50, Chess 20, other 5"])
+        self.assertEqual(self.line(3600, {"LANG": 3600}), ["  On Duolingo: 60 min, all Spanish"])
+        self.assertEqual(self.line(1200, {}), ["  On Duolingo: 20 min"])
+
+
+class FollowUpTest(unittest.TestCase):
+    CONFIG = dict(CFG, follow_up_until="21:00")
+
+    def setUp(self):
+        self.dir = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.paths = (self.dir / "state.json", self.dir / "history.jsonl")
+        kd.tick(self.CONFIG, self.paths, at(0, 5), everyone(100))
+        self.svc = FakeServices({})
+
+    def state(self):
+        return json.loads(self.paths[0].read_text())
+
+    def run_tick(self, now, ann=None, ben=None, cy=None, **kw):
+        """A run where each kid is at a (score, xp) or still at the baseline."""
+        self.svc.snaps = {key: snap(score, xp=xp) for key, (score, xp) in
+                          (("ann", ann or (100, None)), ("ben", ben or (100, None)), ("cy", cy or (100, None)))}
+        return kd.tick(self.CONFIG, self.paths, now, self.svc, **kw)
+
+    def lessons(self, now, ben_score, ben_xp):
+        self.run_tick(now, ann=(104, {"LANG": 1100}), ben=(ben_score, ben_xp), cy=(100, None))
+
+    def test_a_kid_the_email_showed_short_is_pushed_once_when_they_finish(self):
+        self.run_tick(at(10, 0), ann=(104, {"LANG": 1100}))
+        self.assertEqual((self.svc.pushes, self.svc.fetches), ([], 0))  # nothing was sent yet, so nobody is watched
+        self.run_tick(at(13, 55), ann=(104, {"LANG": 1100}), ben=(101, {"LANG": 1010}))
+        self.assertEqual(self.state()["follow_up"], {"date": "2026-12-18", "kids": {
+            "ben": {"lessons": 1, "pushed": False}, "cy": {"lessons": 0, "pushed": False}}})
+        fetches = self.svc.fetches
+        self.lessons(at(14, 30), 103, {"LANG": 1060})
+        self.assertEqual((self.svc.fetches - fetches, self.svc.pushes), (1, []))  # counted again, still short
+        self.lessons(at(15, 0), 103, {"LANG": 1060, "CHESS": 230})
+        self.assertEqual(self.svc.fetches - fetches, 1)  # chess alone doesn't prompt a recount
+        self.lessons(at(15, 30), 106, {"LANG": 1100, "CHESS": 230})
+        self.assertEqual((self.svc.fetches - fetches, self.svc.pushes), (2, [("Duolingo", "Ben finished: 6 Spanish lessons")]))
+        self.lessons(at(16, 0), 107, {"LANG": 1140, "CHESS": 230})
+        self.assertEqual((self.svc.fetches - fetches, len(self.svc.pushes)), (2, 1))
+        self.assertEqual(self.state()["follow_up"]["kids"]["ben"], {"lessons": 6, "pushed": True})
+        self.run_tick(at(21, 5), ann=(104, {"LANG": 1100}), cy=(104, {"LANG": 1100}))
+        self.assertEqual((self.svc.fetches - fetches, len(self.svc.pushes)), (2, 1))  # past follow_up_until
+
+    def test_a_push_that_failed_is_retried_on_the_next_run_without_counting_again(self):
+        self.run_tick(at(13, 55), ann=(104, {"LANG": 1100}), ben=(101, {"LANG": 1010}))
+        self.svc.push_ok = False
+        self.lessons(at(15, 30), 105, {"LANG": 1100})
+        fetches = self.svc.fetches
+        self.assertEqual(len(self.svc.pushes), 1)
+        self.assertFalse(self.state()["follow_up"]["kids"]["ben"]["pushed"])
+        self.svc.push_ok = True
+        self.lessons(at(15, 35), 105, {"LANG": 1100})
+        self.lessons(at(15, 40), 105, {"LANG": 1100})
+        self.assertEqual((len(self.svc.pushes), self.svc.fetches), (2, fetches))
+        self.assertTrue(self.state()["follow_up"]["kids"]["ben"]["pushed"])
+
+    def test_a_count_that_failed_is_tried_again_on_the_next_read_without_a_new_rise(self):
+        self.run_tick(at(13, 55), ann=(104, {"LANG": 1100}), ben=(101, {"LANG": 1010}))
+        self.svc.fail_snapshots = {"ben"}
+        with self.assertLogs("lookout.homeroom.duolingo", "WARNING"):
+            self.lessons(at(15, 0), 105, {"LANG": 1100})  # the goal is reached, but the recount fails
+        self.assertEqual(self.svc.pushes, [])
+        self.assertTrue(self.state()["follow_up"]["kids"]["ben"]["recount"])
+        self.svc.fail_snapshots = set()
+        self.lessons(at(15, 5), 105, {"LANG": 1100})  # no new XP: the spent rise is remembered
+        self.assertEqual(self.svc.pushes, [("Duolingo", "Ben finished: 5 Spanish lessons")])
+        self.assertEqual(self.state()["follow_up"]["kids"]["ben"], {"lessons": 5, "pushed": True})
+        fetches = self.svc.fetches
+        self.lessons(at(15, 10), 105, {"LANG": 1100})
+        self.assertEqual((len(self.svc.pushes), self.svc.fetches), (1, fetches))
+
+    def test_a_forced_or_rejected_send_records_no_follow_up(self):
+        self.run_tick(at(9, 30), ann=(101, None), ben=(101, None), force=True)
+        self.assertNotIn("follow_up", self.state())
+        self.svc.send = mock.Mock(side_effect=kd.MailRejected("Gmail refused the login"))
+        with self.assertRaises(kd.MailRejected):
+            self.run_tick(at(13, 55), ann=(101, None))
+        self.assertNotIn("follow_up", self.state())  # the send came first, and it didn't happen
+
+    def test_a_send_that_may_have_gone_out_still_starts_the_follow_up(self):
+        self.svc.send = mock.Mock(side_effect=kd.MailAttempted("SMTPServerDisconnected"))
+        with self.assertRaises(kd.MailAttempted), self.assertLogs("lookout.homeroom.duolingo", "ERROR"):
+            self.run_tick(at(13, 55), ann=(104, None))
+        self.assertEqual(sorted(self.state()["follow_up"]["kids"]), ["ben", "cy"])
+
+    def test_without_follow_up_until_nobody_is_pushed(self):
+        kd.tick(CFG, self.paths, at(13, 55), FakeServices({k: snap(101) for k in ("ann", "ben", "cy")}))
+        svc = FakeServices({"ann": snap(101), "ben": snap(110, xp={"LANG": 1100}), "cy": snap(101)})
+        kd.tick(CFG, self.paths, at(15, 0), svc)
+        self.assertEqual((svc.pushes, svc.fetches), ([], 0))
+
+
+def jwt(user=1):
+    claims = base64.urlsafe_b64encode(json.dumps({"sub": user}).encode()).decode().rstrip("=")
+    return f"header.{claims}.signature"
+
+
+class WordsLearnedTest(unittest.TestCase):
+    KID = {"name": "Ben", "key": "ben", "language_course": "DUOLINGO_JA_EN"}
+    QUERY = {"learning": "ja", "from": "en", "skills": [{"finishedLevels": 1, "finishedSessions": 2, "skillId": {"id": "s"}}]}
+
+    def ask(self, answer, query=None):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(answer).encode()
+        with mock.patch.object(kd.keychain, "secret", return_value=jwt()), \
+                mock.patch.object(kd.urllib.request, "urlopen", return_value=response) as urlopen:
+            total = kd.Duolingo(CFG).words_total(self.KID, self.QUERY if query is None else query)
+        return total, urlopen
+
+    def test_the_total_comes_from_a_post_of_the_progressed_skills(self):
+        total, urlopen = self.ask({"pagination": {"totalLexemes": 52}})
+        self.assertEqual(total, 52)
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_method(), "POST")
+        self.assertIn("/users/1/courses/ja/en/learned-lexemes?limit=1&", request.full_url)
+        self.assertEqual(request.get_header("Content-type"), "application/json")
+        self.assertEqual(json.loads(request.data), {"lastTotalLexemeCount": 0, "progressedSkills": self.QUERY["skills"]})
+
+    def test_a_course_that_answers_with_no_words_is_unknown_and_so_is_one_with_no_progress(self):
+        self.assertIsNone(self.ask({"pagination": {"totalLexemes": 0}})[0])
+        self.assertIsNone(self.ask({})[0])
+        for query in ({}, dict(self.QUERY, skills=[]), dict(self.QUERY, learning=None), dict(self.QUERY, **{"from": ""})):
+            total, urlopen = self.ask({"pagination": {"totalLexemes": 9}}, query)
+            self.assertIsNone(total)
+            urlopen.assert_not_called()
+
+    def test_a_get_stays_a_get_with_no_body(self):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b"{}"
+        with mock.patch.object(kd.urllib.request, "urlopen", return_value=response) as urlopen:
+            kd.Duolingo._once("https://example.com", "tok")
+        request = urlopen.call_args.args[0]
+        self.assertEqual((request.get_method(), request.data), ("GET", None))
+        self.assertIsNone(request.get_header("Content-type"))
+
+
+class ChessTest(unittest.TestCase):
+    KID = {"name": "Ben", "key": "ben", "language_course": "DUOLINGO_JA_EN"}
+
+    def ask(self, answer):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(answer).encode()
+        with mock.patch.object(kd.keychain, "secret", return_value=jwt()), \
+                mock.patch.object(kd.urllib.request, "urlopen", return_value=response) as urlopen:
+            result = kd.Duolingo(CFG).chess(self.KID)
+        return result, urlopen
+
+    def test_the_rating_is_read_from_beside_the_record_in_the_live_answer(self):
+        result, urlopen = self.ask({"activeMatches": [], "completedMatches": [], "eloRating": 516, "matchHistory": [{"id": 1}],
+                                    "record": {"wins": 3, "losses": 2, "draws": 1}, "paginationToken": "x"})
+        self.assertEqual(result, {"elo": 516, "wins": 3, "losses": 2, "draws": 1})
+        self.assertTrue(urlopen.call_args.args[0].full_url.endswith("/chess/1/1/matches"))
+
+    def test_a_missing_rating_or_count_is_unknown_or_zero_and_an_answer_with_no_record_is_unknown(self):
+        self.assertEqual(self.ask({"eloRating": None, "record": {"wins": 2}})[0], {"elo": None, "wins": 2, "losses": 0, "draws": 0})
+        for answer in ({}, {"eloRating": 516}, {"eloRating": 516, "record": None}, {"record": [1, 2]}, []):
+            self.assertIsNone(self.ask(answer)[0], answer)
+
+
+class RunTest(unittest.TestCase):
+    """run() against stand-ins: the weekly step follows the daily tick on a scheduled run only."""
+
+    class FakeJob:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run(self, body):
+            return body() or 0
+
+    def run_job(self, command=None, **kwargs):
+        calls = []
+        with mock.patch.object(kd.joblog, "Job", self.FakeJob), mock.patch.object(kd, "load_config", return_value=CFG), \
+                mock.patch.object(kd, "Live"), \
+                mock.patch.object(kd, "tick", side_effect=lambda *a, **k: calls.append(("daily", k))), \
+                mock.patch.object(duolingo_week, "tick", side_effect=lambda *a, **k: calls.append(("weekly", k))):
+            code = kd.run(command, **kwargs)
+        return code, calls
+
+    def test_a_scheduled_run_does_the_weekly_step_after_the_daily_tick(self):
+        code, calls = self.run_job()
+        self.assertEqual((code, [name for name, _ in calls]), (0, ["daily", "weekly"]))
+
+    def test_now_and_dry_run_leave_the_weekly_step_alone(self):
+        self.assertEqual([name for name, _ in self.run_job(now=True)[1]], ["daily"])
+        self.assertEqual([name for name, _ in self.run_job(dry_run=True)[1]], ["daily"])
+
+    def test_the_week_command_runs_only_the_weekly_step_with_the_flags(self):
+        _, calls = self.run_job("week", dry_run=True)
+        self.assertEqual(calls, [("weekly", {"force": False, "dry_run": True})])
+        _, calls = self.run_job("week", now=True)
+        self.assertEqual(calls, [("weekly", {"force": True, "dry_run": False})])
+
+
+class MigrationTest(unittest.TestCase):
+    """State written by the code before levels, minutes by subject, and follow-ups existed."""
+
+    def setUp(self):
+        self.dir = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.paths = (self.dir / "state.json", self.dir / "history.jsonl")
+
+    def old_state(self, taken):
+        kids = {k: {"at": taken.isoformat(), "courses": snap(100)["courses"], "language_title": "Spanish",
+                    "score": 100, "streak": 3} for k in ("ann", "ben", "cy")}
+        self.paths[0].write_text(json.dumps({"baseline": {"date": "2026-12-18", "taken_at": taken.isoformat(), "kids": kids},
+                                             "retried": taken.isoformat()}))
+
+    def state(self):
+        return json.loads(self.paths[0].read_text())
+
+    def services(self, score):
+        svc = FakeServices({k: dict(snap(score, xp={"LANG": 1060, "CHESS": 220}), levels={"s0": [1, "active"]})
+                            for k in ("ann", "ben", "cy")})
+        svc.seconds = {k: 1600 for k in ("ann", "ben", "cy")}
+        return svc
+
+    def test_an_old_baseline_gets_a_split_counts_by_score_and_rolls_over_into_the_new_shape(self):
+        self.old_state(at(0, 3))
+        svc = self.services(103)
+        kd.tick(CFG, self.paths, at(10, 0), svc)
+        measure = self.state()["baseline"]["measure"]["ann"]
+        self.assertEqual((measure["seconds"], measure["by_course"]), (1600, {"LANG": 1200, "CHESS": 400}))
+        kd.tick(CFG, self.paths, at(13, 55), svc)
+        text = svc.sent[0][1]
+        self.assertIn("Ann, Spanish: 1 to go", text)  # 103 vs 100 by score, though the snapshot has levels
+        self.assertIn("On Duolingo: 27 min: Spanish 20, Chess 7", text)
+        kd.tick(CFG, self.paths, at(0, 4, day=19), svc)
+        rows = [json.loads(line) for line in self.paths[1].read_text().splitlines()]
+        self.assertEqual({r["kid"] for r in rows}, {"ann", "ben", "cy"})
+        ann = rows[0]
+        self.assertEqual((ann["new_lessons"], ann["minutes"], ann["minutes_by_course"]), (3, 27, {"LANG": 20, "CHESS": 7}))
+        self.assertNotIn("levels", ann)
+        self.assertEqual(self.state()["baseline"]["kids"]["ann"]["levels"], {"s0": [1, "active"]})
+
+    def test_a_late_old_baseline_leaves_the_time_already_on_the_clock_as_other(self):
+        self.old_state(at(7, 10))
+        svc = self.services(101)
+        kd.tick(CFG, self.paths, at(10, 0), svc)
+        measure = self.state()["baseline"]["measure"]["ann"]
+        self.assertEqual((measure["seconds"], measure["by_course"]), (1600, {}))
+        kd.tick(CFG, self.paths, at(13, 55), svc)
+        self.assertIn("  On Duolingo: 27 min\n", svc.sent[0][1])
+
+
+class LessonsReportTest(unittest.TestCase):
+    def report(self, state, svc):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = kd.lessons_report(CFG, state, at(11, 0), svc)
+        return code, out.getvalue().splitlines()
+
+    def test_each_kids_moved_levels_are_listed_in_path_order(self):
+        old = {k: v for k, v in course_snap(realistic_course()).items() if k not in kd.TRANSIENT}
+        no_levels = {k: v for k, v in old.items() if k != "levels"}
+        state = {"baseline": {"date": "2026-12-18", "taken_at": at(0, 5).isoformat(),
+                              "kids": {"ann": old, "ben": no_levels}}}
+        svc = FakeServices({k: course_snap(busy_course()) for k in ("ann", "ben", "cy")})
+        code, lines = self.report(state, svc)
+        self.assertEqual(code, 0)
+        self.assertEqual(lines, [
+            "Ann, Spanish: 4 new lessons since 12:05 AM",
+            "  Unit 4, story 4 (story): turned legendary",
+            "  Unit 21, skill 1 (skill): 2 sessions",
+            "  Unit 22, story 4 (story): 1 session",
+            "Ben, Spanish: 4 new lessons since 12:05 AM",
+            "  This baseline came from before levels were saved, so only the total is known.",
+            "Cy: no baseline today, so nothing to count"])
+
+    def test_a_kid_that_cant_be_reached_is_named_and_a_missing_baseline_is_an_error(self):
+        state = {"baseline": {"date": "2026-12-18", "taken_at": at(0, 5).isoformat(),
+                              "kids": {"ann": course_snap(realistic_course())}}}
+        code, lines = self.report(state, FakeServices({"ann": kd.KidError("Duolingo answered HTTP 404")}))
+        self.assertEqual((code, lines[0]), (0, "Ann: couldn't reach Duolingo (Duolingo answered HTTP 404)"))
+        code, lines = self.report({"baseline": {"date": "2026-12-17", "kids": {}}}, FakeServices({}))
+        self.assertEqual((code, lines), (1, ["No baseline for today yet; the job takes one after midnight."]))
+
+
+class ConfigTest(unittest.TestCase):
+    def load(self, **extra):
+        with mock.patch.object(kd, "load_kids_config", return_value=dict(CFG, **extra)):
+            return kd.load_config()
+
+    def test_the_new_settings_are_checked_and_all_of_them_are_optional(self):
+        self.assertEqual(self.load()["required_lessons"], 4)
+        self.load(measure_hours=["06:00", "23:00"], follow_up_until="21:00", weekly={"send_day": "Saturday", "send_at": "08:00"})
+        for bad in ({"measure_hours": ["22:00", "07:00"]}, {"measure_hours": "07:00"}, {"measure_hours": ["7am", "10pm"]},
+                    {"follow_up_until": "9pm"}, {"weekly": {"send_day": "Someday", "send_at": "08:00"}},
+                    {"weekly": {"send_day": "Saturday"}}, {"weekly": "Saturday"},
+                    {"measure_hours": ["07:00", "20:00"], "follow_up_until": "21:00"}, {"follow_up_until": "22:30"}):
+            with self.assertRaises(SystemExit, msg=str(bad)), mock.patch.object(kd.sys, "stderr", io.StringIO()):
+                self.load(**bad)
 
 
 if __name__ == "__main__":

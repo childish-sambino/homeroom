@@ -4,14 +4,19 @@ import argparse
 
 
 def parser():
-    top = argparse.ArgumentParser(prog="homeroom", description="Email the kids' Duolingo check and weekly Xbox summary.")
+    top = argparse.ArgumentParser(prog="homeroom", description="Email the kids' daily and weekly Duolingo emails and the weekly Xbox summary.")
     commands = top.add_subparsers(dest="job", required=True, metavar="{duolingo,xbox}")
 
-    duolingo = commands.add_parser("duolingo", help="the daily Duolingo check",
-                                   description="Email the daily Duolingo progress check for each kid.")
-    duolingo.add_argument("--dry-run", action="store_true", help="print the email instead of sending; save no state")
+    duolingo = commands.add_parser("duolingo", help="the daily and weekly Duolingo emails",
+                                   description="Email the daily Duolingo progress check for each kid, and a weekly summary.")
+    duolingo.add_argument("command", nargs="?", choices=("week", "lessons"),
+                          help="week: preview or send the weekly email (needs --dry-run or --now); "
+                               "lessons: list today's counted lessons per kid; none: the job run")
+    duolingo.add_argument("--dry-run", action="store_true",
+                          help="print the email instead of sending (the weekly one too, with an HTML preview); save no state")
     duolingo.add_argument("--now", action="store_true",
-                          help="send now, regardless of the time or an earlier send; doesn't count as today's")
+                          help="send now (the weekly one's latest Saturday), regardless of the time or an earlier send; "
+                               "doesn't count as the scheduled one")
 
     xbox = commands.add_parser("xbox", help="the weekly Xbox summary",
                                description="Email the weekly Xbox summary: per kid, the games played each day and for how long.")
@@ -28,7 +33,9 @@ def main(argv=None):
     args = parser().parse_args(argv)
     # Imported here so --help doesn't read jobs.toml, and a job loads only its own module.
     if args.job == "duolingo":
+        if args.command == "week" and not (args.dry_run or args.now):
+            parser().error("duolingo week needs --dry-run or --now")
         from homeroom import duolingo
-        return duolingo.run(dry_run=args.dry_run, now=args.now)
+        return duolingo.run(args.command, dry_run=args.dry_run, now=args.now)
     from homeroom import xbox
     return xbox.run(args.command, dry_run=args.dry_run, now=args.now)

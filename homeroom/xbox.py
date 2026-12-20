@@ -62,6 +62,9 @@ from homeroom.config import load_config as load_kids_config
 from homeroom.mail import FONT, PATH_GREEN, SLATE, TRACK, MailAttempted, page_html, send_mail, td
 from homeroom.paths import CONFIG, PREVIEW, PROFILE, WEEKS, XBOX_JOB, XBOX_LOG, XBOX_STATE as STATE
 from homeroom.retry import KidError, Transient, with_retries
+# KEEP_WEEKS and PATH_GREEN are imported for tests/test_xbox.py, which reads them from this module.
+from homeroom.week import (KEEP_WEEKS, TABLE, WEEKDAYS, bar_html, bar_percent, date_range, day_label, due_week,
+                           latest_saturday, minutes_text, record, window_dates)
 
 log = joblog.get(__name__)
 
@@ -87,12 +90,6 @@ SESSION_DOMAINS = ("microsoft.com", "live.com", "microsoftonline.com")
 SESSION_MARK = "homeroom-session.sha256"  # in the profile: the export it last loaded, so it loads each one once
 NAV_TIMEOUT_MS = 60_000
 API_TIMEOUT_MS = 30_000
-
-ATTEMPT_EVERY = datetime.timedelta(hours=1)  # between browser launches for a week that keeps failing
-CATCH_UP = datetime.timedelta(days=3)  # a week not sent within this long of its send time is skipped
-KEEP_WEEKS = 12  # weeks of send history kept in the state file
-WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
-MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 UTC = datetime.timezone.utc
 
@@ -123,11 +120,6 @@ def parse_timespan(text):
     days, hours, minutes, seconds, fraction = match.groups()
     return (int(days or 0) * 86400 + int(hours) * 3600 + int(minutes) * 60 + int(seconds)
             + (float(f"0.{fraction}") if fraction else 0.0))
-
-
-def window_dates(saturday):
-    """The seven days ending the day before `saturday`, oldest first (Saturday through Friday)."""
-    return [saturday - datetime.timedelta(days=n) for n in range(7, 0, -1)]
 
 
 def game_names(data):
@@ -257,30 +249,12 @@ def game_totals(weeks):
     return sorted(totals.items(), key=lambda g: (-g[1], g[0]))
 
 
-def minutes_text(minutes):
-    hours, rest = divmod(int(minutes), 60)
-    if not hours:
-        return f"{rest} min"
-    return f"{hours} h" if not rest else f"{hours} h {rest} min"
-
-
 def hours_text(minutes):
     """Subject-line time: minutes under an hour, else hours to the nearest half."""
     if 0 < minutes < 60:
         return f"{minutes} min"
     halves = int(minutes / 30 + 0.5)
     return f"{halves // 2} h" if halves % 2 == 0 else f"{halves / 2:g} h"
-
-
-def day_label(day):
-    return WEEKDAYS[day.weekday()][:3]
-
-
-def date_range(window):
-    first, last = window[0], window[-1]
-    start = f"{MONTHS[first.month - 1]} {first.day}"
-    end = str(last.day) if first.month == last.month else f"{MONTHS[last.month - 1]} {last.day}"
-    return f"{start}–{end}"
 
 
 def headline(weeks):
@@ -334,26 +308,6 @@ def build_text(weeks, window, lead):
         lines.append("  Day by day")
         lines += [f"    {day_label(d['date'])}  {day_text(d)}" for d in w["days"]]
     return "\n".join(lines) + "\n"
-
-
-def bar_percent(minutes, scale):
-    """A bar's width as a whole percent of the longest one; 0 for no play, and at least 3 so a short day shows."""
-    if minutes <= 0 or scale <= 0:
-        return 0
-    return min(100, max(3, round(100 * minutes / scale)))
-
-
-TABLE = 'role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"'
-
-
-def bar_html(percent):
-    if not percent:  # an empty outline, so a quiet day reads as a day and not a gap
-        return (f'<table {TABLE}><tr><td width="10" height="10" style="width:10px;height:10px;border:1px solid {TRACK};'
-                f'border-radius:6px;font-size:0;line-height:0">&nbsp;</td><td>&nbsp;</td></tr></table>')
-    fill = (f'<td width="{percent}%" height="10" style="width:{percent}%;height:10px;background-color:{PATH_GREEN};'
-            f'border-radius:3px;font-size:0;line-height:0">&nbsp;</td>')
-    rest = '<td style="font-size:0;line-height:0">&nbsp;</td>' if percent < 100 else ""
-    return f"<table {TABLE}><tr>{fill}{rest}</tr></table>"
 
 
 def summary_html(weeks):
@@ -411,50 +365,6 @@ def build_email(kids, window):
     weeks = ordered([kid_week(k, window) for k in kids])
     lead = headline(weeks)
     return subject_line(weeks, window), build_text(weeks, window, lead), build_html(weeks, lead)
-
-
-# ---- Schedule ----
-
-def send_time(xbox):
-    return datetime.datetime.strptime(xbox["send_at"], "%H:%M").time()
-
-
-def latest_saturday(xbox, today):
-    """The most recent send_day on or before `today`."""
-    target = WEEKDAYS.index(xbox["send_day"])
-    return today - datetime.timedelta(days=(today.weekday() - target) % 7)
-
-
-def scheduled_week(xbox, now):
-    """(send day, its send time) for the latest send time that has passed."""
-    day = latest_saturday(xbox, now.date())
-    when = datetime.datetime.combine(day, send_time(xbox), tzinfo=now.tzinfo)
-    if when > now:
-        day -= datetime.timedelta(days=7)
-        when = datetime.datetime.combine(day, send_time(xbox), tzinfo=now.tzinfo)
-    return day, when
-
-
-def due_week(xbox, state, now):
-    """The send day whose email is due now, or None: the latest send time has passed, was within CATCH_UP, hasn't
-    gone out, and the browser wasn't launched for it in the last ATTEMPT_EVERY."""
-    day, when = scheduled_week(xbox, now)
-    if now - when > CATCH_UP:
-        return None
-    week = (state.get("weeks") or {}).get(day.isoformat()) or {}
-    if week.get("sent_at"):
-        return None
-    last = week.get("attempt_at")
-    if last and now - datetime.datetime.fromisoformat(last) < ATTEMPT_EVERY:
-        return None
-    return day
-
-
-def record(state, day, **fields):
-    weeks = state.setdefault("weeks", {})
-    weeks.setdefault(day.isoformat(), {}).update(fields)
-    for old in sorted(weeks)[:-KEEP_WEEKS]:
-        del weeks[old]
 
 
 # ---- Microsoft ----

@@ -2,6 +2,8 @@
   "timezone": "America/Chicago",
   "send_at": "13:55",
   "required_lessons": 4,
+  "measure_hours": ["07:00", "22:00"],
+  "follow_up_until": "21:00",
   "from": "sender@example.com",
   "to": ["parent1@example.com", "parent2@example.com"],
   "fixer": "Pat",
@@ -10,6 +12,10 @@
     {"name": "Ben", "key": "ben", "language_course": "DUOLINGO_JA_EN", "xbox_name": "Benjamin"},
     {"name": "Cy", "key": "cy", "language_course": "DUOLINGO_ES_EN"}
   ],
+  "weekly": {
+    "send_day": "Saturday",
+    "send_at": "08:00"
+  },
   "xbox": {
     "to": ["parent1@example.com", "parent2@example.com"],
     "send_day": "Saturday",

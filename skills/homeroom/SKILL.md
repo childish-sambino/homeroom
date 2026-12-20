@@ -1,6 +1,6 @@
 ---
 name: homeroom
-description: Run and maintain homeroom, the emails that report whether the kids did their Duolingo and how much Xbox they played. Use when asked whether the kids did their Duolingo today, to preview or resend either email, to refresh an expired Duolingo token or Microsoft sign-in, to change the config (recipients, send time, lesson goal, kids), to read the daily history in history.jsonl, or to troubleshoot a missing or failing email from the logs.
+description: Run and maintain homeroom, the emails that report whether the kids did their Duolingo (daily, and a weekly summary) and how much Xbox they played. Use when asked whether the kids did their Duolingo today, how many lessons a kid did and which ones counted, to preview or resend any of the emails, to refresh an expired Duolingo token or Microsoft sign-in, to change the config (recipients, send time, lesson goal, kids), to read the daily history in history.jsonl, or to troubleshoot a missing or failing email from the logs.
 ---
 
 # Homeroom
@@ -12,6 +12,9 @@ Run every command from the homeroom checkout, with its venv: `.venv/bin/homeroom
 ```sh
 .venv/bin/homeroom duolingo --dry-run   # fetch and print the subject and plain text now; sends nothing, saves no state
 .venv/bin/homeroom duolingo --now       # send now; doesn't use up the scheduled send
+.venv/bin/homeroom duolingo lessons     # today's counted lessons per kid, level by level; sends and saves nothing
+.venv/bin/homeroom duolingo week --dry-run   # the weekly Duolingo email; also writes tmp/email-preview/duolingo-weekly.html
+.venv/bin/homeroom duolingo week --now  # send the latest Saturday's week now
 .venv/bin/homeroom xbox --dry-run       # also writes tmp/email-preview/xbox-weekly.html
 .venv/bin/homeroom xbox --now           # send the latest Saturday's week now
 .venv/bin/homeroom xbox fetch           # each kid's minutes per day and game, as JSON
@@ -24,14 +27,14 @@ Use `--dry-run` first. `--now` sends a real email to the parents, so ask before 
 
 | File in data/ | What |
 | --- | --- |
-| `config.json` | timezone, send time, lesson goal, sender, recipients, `fixer`, the kids (`name`, `key`, `language_course`, optional `xbox_name`), and the `xbox` block (`to`, `send_day`, `send_at`). `config.example.json` in the checkout shows the shape. |
-| `state.json` | Today's baseline per kid, and whether today's email went (`sent`, or `mail_failed`). |
-| `history.jsonl` | One row per kid per finished day: `date`, `kid`, `new_lessons`, `xp_by_course`, `xp_by_subject`, `partial` (the baseline came after 00:30, so the count is a lower bound). |
+| `config.json` | timezone, send time, lesson goal, sender, recipients, `fixer`, the kids (`name`, `key`, `language_course`, optional `xbox_name`), `measure_hours` (when runs read the kids' courses to split minutes), `follow_up_until` (when the finished-late push stops), and the `weekly` (`send_day`, `send_at`) and `xbox` (`to`, `send_day`, `send_at`) blocks. `config.example.json` in the checkout shows the shape. |
+| `state.json` | Today's baseline per kid (with each level's finished sessions and state), `baseline.measure` (the day's running minutes split per kid), `follow_up` (the kids the email showed short, and whether each was pushed), `weekly` (`since` and which weeks went out), and whether today's email went (`sent`, or `mail_failed`). |
+| `history.jsonl` | One row per kid per finished day: `date`, `kid`, `new_lessons`, `xp_by_course`, `xp_by_subject`, `partial` (the baseline came after 00:30, so the count is a lower bound), and from the day the split went in `levels` (the levels that moved: name, type, sessions, legendary), `minutes`, `minutes_by_course` (minutes by course id; `other` is time no XP explains) with `course_info` (each course's subject and title), `words_total` (null when unknown), and `chess` (`elo`, `wins`, `losses`, `draws`). A row from before those fields lacks them, and the weekly email shows "No data" for it. |
 | `xbox-state.json`, `xbox/<saturday>.json` | Which Xbox weeks went out, and each sent week's minutes per kid, day, and game. |
 | `xbox/chrome-profile/` | The saved Microsoft sign-in. |
 | `duolingo.log`, `xbox.log` | Job logs. A log over about 1 MB moves to `<log>.1`. |
 
-To answer "did the kids do their Duolingo today", run `homeroom duolingo --dry-run` and read the status rows, or read yesterday and earlier from `history.jsonl`. A kid met the goal when `new_lessons` is at least `required_lessons` in the config.
+To answer "did the kids do their Duolingo today", run `homeroom duolingo --dry-run` and read the status rows, or read yesterday and earlier from `history.jsonl`. A kid met the goal when `new_lessons` is at least `required_lessons` in the config. The weekly email reads the same rows.
 
 ## Changing the config
 
@@ -71,6 +74,10 @@ Read the tail of `data/duolingo.log` or `data/xbox.log` first.
 
 - **No email at send time:** `state.json` shows `sent` or `mail_failed` for today. If the day's first run came after `send_at` (a fresh install, or a Mac asleep since before midnight), that day is skipped on purpose. The log says "baseline came after ...".
 - **"Can't tell" for a kid:** a rejected or missing token (refresh it) or a Duolingo outage (it retries every 30 minutes for the baseline, and the next day recovers).
+- **A kid says they did N lessons:** run `homeroom duolingo lessons` for today, or read the `levels` field of yesterday's row in `history.jsonl`. It names each level that moved, with its sessions and whether it turned legendary. A baseline from before levels were saved prints only the total.
+- **Minutes show "other":** time with no XP rise to explain it, or time on the clock before a late baseline (one taken after 00:30). A day's seconds are shared by the XP that rose between readings, and the send and the rollover each read once more, so runs a sleeping Mac missed still split by XP share when it wakes. A day with no minutes at all means the day's total couldn't be read.
+- **No follow-up push:** it needs `follow_up_until` in the config, the Pushover secrets (`pushover-user` and `pushover-token-jobs`, or the job's `push_app` token), and a kid the afternoon email showed short. It fires once per kid, the first read after their language XP rises and the lessons reach the goal. `state.json`'s `follow_up` shows what it is watching.
+- **No weekly email:** needs the `weekly` block. A week whose send time passed before the first run after an upgrade is skipped on purpose (`weekly.since` in `state.json`). `homeroom duolingo week --now` sends the latest one by hand.
 - **A count that says "at least N":** that kid's baseline was taken after 00:30, so earlier lessons weren't seen.
 - **Xbox email shows "No data" for the first day:** it was sent after Saturday, and Microsoft's report reaches back only two weeks.
 - **Xbox run fails on launch:** the job uses Google Chrome when it's installed and Playwright's bundled Chromium otherwise; without Chrome, run `.venv/bin/playwright install --with-deps chromium`. A sign-in saved by one browser may not carry over to the other, so sign in again after installing or removing Chrome.

@@ -12,7 +12,7 @@ setup = [
 
 [jobs.duolingo]
 title = "Duolingo check"
-about = "Emails a daily Duolingo check at the configured send time (data/config.json): per kid, new language lessons toward the day's goal, XP, minutes, and streak. The agent runs every 5 minutes; it takes each day's baseline after midnight and sends once, doing nothing in between. A kid whose Keychain token (duolingo-token-<key>) is missing or rejected shows up in the email as needing a new one."
+about = "Emails a daily Duolingo check at the configured send time (data/config.json): per kid, new language lessons toward the day's goal, XP, minutes split by subject, and streak. Also emails a weekly Duolingo summary on the weekly block's send_day and send_at, covering the previous Saturday through Friday from data/history.jsonl. The agent runs every 5 minutes; it takes each day's baseline after midnight. During measure_hours each run makes one small request per kid, and more only when a kid's XP rose, to split the day's minutes by subject. Until follow_up_until it pushes once when a kid the daily email showed short finishes the lessons, through the shared jobs Pushover app unless the job sets a push_app. A kid whose Keychain token (duolingo-token-<key>) is missing or rejected shows up in the email as needing a new one."
 
 secrets = ["gmail-app-password", "duolingo-token-*"]
 files = ["data/config.json", "data/state.json", "data/history.jsonl"]
