@@ -22,7 +22,7 @@ Both emails are HTML with a plain-text part in the same order.
 
 Duolingo has no public API for this, so homeroom calls the same endpoints the website uses, with each kid's `jwt_token` cookie as a bearer token. Each local day's first run takes a baseline snapshot of every kid (the language progress score and each course's XP). At send time it takes a current snapshot and reports the difference. Totals for the day before go to `data/history.jsonl`, one row per kid.
 
-Microsoft has no public API for Xbox play time either. Homeroom drives your installed Google Chrome with Playwright, on a sign-in it saved in its own profile, and reads the JSON that account.microsoft.com/family loads for each child's app report. That report is bucketed by UTC day, so homeroom re-buckets its hourly entries into your timezone's local days, daylight saving included. A day counts only when the report covers all of it.
+Microsoft has no public API for Xbox play time either. Homeroom drives a headless browser with Playwright, on a sign-in it saved in its own profile, and reads the JSON that account.microsoft.com/family loads for each child's app report. That report is bucketed by UTC day, so homeroom re-buckets its hourly entries into your timezone's local days, daylight saving included. A day counts only when the report covers all of it.
 
 lookout runs interval agents only, so each job wakes on a timer (every 5 minutes for Duolingo, every 15 for Xbox) and decides whether there is anything to do. Most runs exit without touching the network. A Mac that was asleep at send time sends on wake. A failing run retries later without sending twice, and a send that failed after the message may have gone out counts as sent.
 
@@ -30,7 +30,7 @@ lookout runs interval agents only, so each job wakes on a timer (every 5 minutes
 
 - macOS, because the jobs run under launchd and the secrets live in the Keychain.
 - Python 3.10 or later and [uv](https://docs.astral.sh/uv/) (or any way to make a venv).
-- Google Chrome, for the Xbox email. Playwright drives the installed Chrome, so there is no browser to download.
+- A browser for the Xbox email: Google Chrome if it's installed, otherwise Playwright's bundled Chromium (`.venv/bin/playwright install --with-deps chromium`; Google ships no Chrome for Linux on ARM). The user agent matches the platform the job runs on.
 - A Gmail account with an app password, to send from.
 - A Microsoft family organizer account, for the Xbox email.
 
@@ -62,7 +62,7 @@ Everything private goes in `data/` in the clone (gitignored). The scheduled jobs
    ```sh
    .venv/bin/homeroom xbox login
    ```
-   Chrome opens. Sign in as the family organizer, tick "Stay signed in", wait for the family page, and press Return in the terminal. The sign-in lives in `data/xbox/chrome-profile`. When it expires, the Xbox run fails, pushes once a day, and names this command.
+   A browser window opens. Sign in as the family organizer, tick "Stay signed in", wait for the family page, and press Return in the terminal. The sign-in lives in `data/xbox/chrome-profile`. When it expires, the Xbox run fails, pushes once a day, and names this command.
 5. **Preview both emails** before installing anything:
    ```sh
    .venv/bin/homeroom duolingo --dry-run
@@ -90,7 +90,7 @@ homeroom xbox fetch
 | --- | --- |
 | `--dry-run` | Fetch and print the subject and plain-text part at any time. Send nothing and save no state. The Xbox dry run also writes the HTML to `tmp/email-preview/xbox-weekly.html`. |
 | `--now` | Send now, whatever the time or whether it already went. It doesn't use up the scheduled send. For Xbox it sends the latest Saturday's week. |
-| `xbox login` | Open Chrome to sign in to Microsoft. |
+| `xbox login` | Open the browser to sign in to Microsoft. |
 | `xbox fetch` | Print each kid's minutes per day and game as JSON. |
 
 ## Files

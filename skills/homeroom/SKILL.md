@@ -15,7 +15,7 @@ Run every command from the homeroom checkout, with its venv: `.venv/bin/homeroom
 .venv/bin/homeroom xbox --dry-run       # also writes tmp/email-preview/xbox-weekly.html
 .venv/bin/homeroom xbox --now           # send the latest Saturday's week now
 .venv/bin/homeroom xbox fetch           # each kid's minutes per day and game, as JSON
-.venv/bin/homeroom xbox login           # sign in to Microsoft in Chrome (needs the user at the keyboard)
+.venv/bin/homeroom xbox login           # sign in to Microsoft in a browser window (needs the user at the keyboard)
 ```
 
 Use `--dry-run` first. `--now` sends a real email to the parents, so ask before running it.
@@ -52,7 +52,7 @@ The Gmail app password is the Keychain item `gmail-app-password`. If the log say
 
 ## Refreshing the Microsoft sign-in
 
-When the Xbox run fails with "the Microsoft sign-in expired", the user runs `.venv/bin/homeroom xbox login`, signs in as the family organizer with "Stay signed in" ticked, waits for the family page, and presses Return. This opens a real Chrome window, so tell the user to run it themselves, then confirm with `homeroom xbox fetch`.
+When the Xbox run fails with "the Microsoft sign-in expired", the user runs `.venv/bin/homeroom xbox login`, signs in as the family organizer with "Stay signed in" ticked, waits for the family page, and presses Return. This opens a real browser window, so tell the user to run it themselves, then confirm with `homeroom xbox fetch`.
 
 ## The jobs
 
@@ -73,5 +73,5 @@ Read the tail of `data/duolingo.log` or `data/xbox.log` first.
 - **"Can't tell" for a kid:** a rejected or missing token (refresh it) or a Duolingo outage (it retries every 30 minutes for the baseline, and the next day recovers).
 - **A count that says "at least N":** that kid's baseline was taken after 00:30, so earlier lessons weren't seen.
 - **Xbox email shows "No data" for the first day:** it was sent after Saturday, and Microsoft's report reaches back only two weeks.
-- **Xbox run fails on launch:** Chrome must be installed, since Playwright drives it rather than a bundled browser.
+- **Xbox run fails on launch:** the job uses Google Chrome when it's installed and Playwright's bundled Chromium otherwise; without Chrome, run `.venv/bin/playwright install --with-deps chromium`. A sign-in saved by one browser may not carry over to the other, so sign in again after installing or removing Chrome.
 - **Gmail refused the login:** the day's sends stop (`mail_failed`) and one crash push goes out. Store a fresh app password.

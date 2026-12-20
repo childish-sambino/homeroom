@@ -12,6 +12,7 @@ import logging
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 from homeroom import xbox as kx
@@ -174,6 +175,54 @@ class UserAgentTest(unittest.TestCase):
         for version in (None, "", "Chrome", "171"):
             self.assertIn(f"Chrome/{kx.FALLBACK_VERSION} Safari", kx.user_agent(version))
         self.assertNotIn("Headless", kx.user_agent("171.0.9000.12"))
+
+
+class FakeBrowser:
+    version = "143.0.7499.4"
+
+    def close(self):
+        pass
+
+
+class FakeChromium:
+    def __init__(self):
+        self.launches, self.persistent = [], []
+
+    def launch(self, **kwargs):
+        self.launches.append(kwargs)
+        return FakeBrowser()
+
+    def launch_persistent_context(self, profile, **kwargs):
+        self.persistent.append(kwargs)
+
+
+class BrowserChoiceTest(unittest.TestCase):
+    """Linux on ARM has no Google Chrome, so the job falls back to Playwright's bundled Chromium there."""
+
+    def launch_with(self, chrome_installed, platform):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        chrome = tmp / "chrome"
+        if chrome_installed:
+            chrome.write_text("")
+        playwright = mock.Mock(chromium=FakeChromium())
+        with mock.patch.object(kx, "PROFILE", tmp / "profile"), mock.patch.object(kx.sys, "platform", platform), \
+                mock.patch.dict(kx.CHROME_PATHS, {platform: str(chrome)}):
+            kx.launch(playwright, headless=True)
+        return playwright.chromium
+
+    def test_without_chrome_both_launches_use_the_bundled_chromium_and_a_linux_user_agent(self):
+        chromium = self.launch_with(chrome_installed=False, platform="linux")
+        self.assertIsNone(chromium.launches[0]["channel"])
+        self.assertIsNone(chromium.persistent[0]["channel"])
+        agent = chromium.persistent[0]["user_agent"]
+        self.assertIn("X11; Linux x86_64", agent)
+        self.assertIn("Chrome/143.0.7499.4 Safari", agent)
+
+    def test_an_installed_chrome_is_used_with_a_mac_user_agent_on_a_mac(self):
+        chromium = self.launch_with(chrome_installed=True, platform="darwin")
+        self.assertEqual(chromium.launches[0]["channel"], "chrome")
+        self.assertEqual(chromium.persistent[0]["channel"], "chrome")
+        self.assertIn("Macintosh", chromium.persistent[0]["user_agent"])
 
 
 class RosterTest(unittest.TestCase):

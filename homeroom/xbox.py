@@ -35,6 +35,7 @@ Usage:
 """
 
 import datetime
+import pathlib
 import html
 import json
 import re
@@ -54,9 +55,14 @@ log = joblog.get(__name__)
 
 FAMILY = "https://account.microsoft.com/family/home"
 # Headless Chrome's own user agent says "HeadlessChrome", which Microsoft's front door resets with an HTTP/2 error,
-# so the job sends a normal Chrome one, built from the installed Chrome's version (the fallback's when it can't read it).
-USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
-              "Chrome/{version} Safari/537.36")
+# so the job sends a normal Chrome one for this platform, built from the browser's version (the fallback's when it
+# can't read it). Chrome reports the same platform token on every Linux machine, ARM included.
+PLATFORMS = {"darwin": "Macintosh; Intel Mac OS X 10_15_7", "linux": "X11; Linux x86_64"}
+USER_AGENT = "Mozilla/5.0 ({platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{version} Safari/537.36"
+# Where Playwright looks for an installed Google Chrome. Without one (Google ships none for Linux on ARM), the job
+# uses Playwright's bundled Chromium, installed with `.venv/bin/playwright install chromium`.
+CHROME_PATHS = {"darwin": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "linux": "/opt/google/chrome/chrome"}
 FALLBACK_VERSION = "159.0.8154.108"
 LOGIN_COMMAND = ".venv/bin/homeroom xbox login"
 NAV_TIMEOUT_MS = 60_000
@@ -454,30 +460,41 @@ def signed_in(url):
     return parts.hostname == "account.microsoft.com" and parts.path.startswith("/family")
 
 
-def user_agent(version):
-    """The normal Chrome user agent for a Chrome `version` like 159.0.8154.108; the fallback's when it isn't one."""
+def user_agent(version, platform=None):
+    """The normal Chrome user agent for a Chrome `version` like 159.0.8154.108 on `platform` (sys.platform by
+    default); the fallback version's when it isn't one."""
     ok = re.fullmatch(r"\d+(\.\d+){3}", str(version or ""))
-    return USER_AGENT.format(version=version if ok else FALLBACK_VERSION)
+    token = PLATFORMS.get(platform or sys.platform, PLATFORMS["linux"])
+    return USER_AGENT.format(platform=token, version=version if ok else FALLBACK_VERSION)
 
 
-def installed_user_agent(playwright):
-    """user_agent() for the installed Chrome, read from a throwaway launch."""
+def chrome_channel(platform=None):
+    """"chrome" when Google Chrome is installed where Playwright looks for it, else None for the bundled Chromium."""
+    path = CHROME_PATHS.get(platform or sys.platform)
+    return "chrome" if path and pathlib.Path(path).exists() else None
+
+
+def installed_user_agent(playwright, channel):
+    """user_agent() for the browser the job launches, read from a throwaway launch."""
     try:
-        browser = playwright.chromium.launch(channel="chrome", headless=True, timeout=NAV_TIMEOUT_MS)
+        browser = playwright.chromium.launch(channel=channel, headless=True, timeout=NAV_TIMEOUT_MS)
         try:
             return user_agent(browser.version)
         finally:
             browser.close()
     except Exception as err:  # the real launch comes next and reports a missing Chrome properly
-        log.warning(f"couldn't read Chrome's version ({type(err).__name__}); using {FALLBACK_VERSION}")
+        log.warning(f"couldn't read the browser's version ({type(err).__name__}); using {FALLBACK_VERSION}")
         return user_agent(None)
 
 
 def launch(playwright, headless):
     PROFILE.mkdir(parents=True, exist_ok=True)
+    channel = chrome_channel()
+    if channel is None:
+        log.info("Google Chrome isn't installed, so using Playwright's bundled Chromium")
     return playwright.chromium.launch_persistent_context(
-        str(PROFILE), channel="chrome", headless=headless, viewport={"width": 1280, "height": 900},
-        user_agent=installed_user_agent(playwright) if headless else None,
+        str(PROFILE), channel=channel, headless=headless, viewport={"width": 1280, "height": 900},
+        user_agent=installed_user_agent(playwright, channel) if headless else None,
         args=["--disable-blink-features=AutomationControlled"], timeout=NAV_TIMEOUT_MS)
 
 
