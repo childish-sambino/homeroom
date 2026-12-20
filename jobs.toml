@@ -25,10 +25,11 @@ log = "data/duolingo.log"
 
 [jobs.xbox]
 title = "Xbox week"
-about = "Emails a weekly Xbox summary on the configured day and time (data/config.json, the xbox block): per kid, the games played each day and for how long over the previous Saturday through Friday. It reads Microsoft's family page in a headless Chrome on a saved sign-in (data/xbox/chrome-profile); when that sign-in expires the run fails and pushes, and `.venv/bin/homeroom xbox login` signs in again. The agent runs every 15 minutes, launches the browser only once the week is due, and retries a failing week at most once an hour."
+about = "Emails a weekly Xbox summary on the configured day and time (data/config.json, the xbox block): per kid, the games played each day and for how long over the previous Saturday through Friday. It reads Microsoft's family page in a headless Chrome on a saved sign-in (data/xbox/chrome-profile); when that sign-in expires the run fails and pushes, and `.venv/bin/homeroom xbox login` signs in again. A server with no display loads the sign-in from the xbox-session secret, which `.venv/bin/homeroom xbox export-session` saves on a signed-in machine. The agent runs every 15 minutes, launches the browser only once the week is due, and retries a failing week at most once an hour."
 
-secrets = ["gmail-app-password"]
-# The saved sign-in isn't copied: a browser profile only opens on the machine that made it.
+# The profile isn't copied, since a browser profile only opens on the machine that made it. xbox-session carries its
+# Microsoft cookies instead (`homeroom xbox export-session`).
+secrets = ["gmail-app-password", "xbox-session"]
 files = ["data/config.json", "data/xbox-state.json"]
 
 [[jobs.xbox.agents]]

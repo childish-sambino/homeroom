@@ -14,6 +14,10 @@ reads the same JSON account.microsoft.com/family loads for each child's app repo
 where a browser launches, so the rest of the module loads without it. Once a week the saved sign-in is used headlessly; when it has
 expired the run fails with the login command, which pushes once a day.
 
+A browser profile only opens on the machine that made it, so a server with no display gets its sign-in from one that
+has it: `xbox export-session` saves the profile's Microsoft cookies as the xbox-session secret, `lookout deploy`
+copies the secret, and the server's next run loads them into its own profile, once per export.
+
 lookout only runs interval agents, so the agent runs every 15 minutes and this module decides what to do:
   - Before this week's send time, or after the week was sent: exit without launching a browser.
   - At or after send time, within a few days of it (a Mac asleep Saturday morning sends on wake): fetch, build, send,
@@ -24,6 +28,7 @@ start of its window; the email shows that day as "No data".
 
 Usage:
     .venv/bin/python -I -m homeroom xbox login      # one time: sign in as the family organizer
+    .venv/bin/python -I -m homeroom xbox export-session  # save the sign-in as a secret, for a server to load
     .venv/bin/python -I -m homeroom xbox fetch      # print each kid's minutes per day and game, as JSON
     .venv/bin/python -I -m homeroom xbox            # what the launchd agent runs
     .venv/bin/python -I -m homeroom xbox --dry-run  # fetch, print the subject and plain text, write the HTML to
@@ -34,17 +39,24 @@ Usage:
     .venv/bin/lookout install xbox                  # run every 15 minutes via launchd
 """
 
+import base64
+import binascii
 import datetime
+import getpass
+import gzip
+import hashlib
 import pathlib
 import html
 import json
 import re
+import subprocess
 import sys
 import time
 import urllib.parse
+import zlib
 from zoneinfo import ZoneInfo
 
-from lookout import joblog, jsonfile
+from lookout import joblog, jsonfile, keychain, machine
 
 from homeroom.config import load_config as load_kids_config
 from homeroom.mail import FONT, PATH_GREEN, SLATE, TRACK, MailAttempted, page_html, send_mail, td
@@ -59,12 +71,20 @@ FAMILY = "https://account.microsoft.com/family/home"
 # can't read it). Chrome reports the same platform token on every Linux machine, ARM included.
 PLATFORMS = {"darwin": "Macintosh; Intel Mac OS X 10_15_7", "linux": "X11; Linux x86_64"}
 USER_AGENT = "Mozilla/5.0 ({platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{version} Safari/537.36"
-# Where Playwright looks for an installed Google Chrome. Without one (Google ships none for Linux on ARM), the job
-# uses Playwright's bundled Chromium, installed with `.venv/bin/playwright install chromium`.
+# Where Playwright looks for an installed Google Chrome. Without one (a server, or Linux on ARM, where Google ships
+# none), the job uses Playwright's full Chromium build, installed with `.venv/bin/playwright install chromium`. Its
+# "chromium" channel runs Chrome's own headless mode; Playwright's default headless shell gets the same HTTP/2 reset
+# from Microsoft whatever the user agent says.
 CHROME_PATHS = {"darwin": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
                 "linux": "/opt/google/chrome/chrome"}
 FALLBACK_VERSION = "159.0.8154.108"
 LOGIN_COMMAND = ".venv/bin/homeroom xbox login"
+EXPORT_COMMAND = ".venv/bin/homeroom xbox export-session"
+SESSION_SECRET = "xbox-session"
+# The sign-in cookies worth exporting: Microsoft's account site and its two sign-in services. The profile's ad and
+# analytics cookies stay behind.
+SESSION_DOMAINS = ("microsoft.com", "live.com", "microsoftonline.com")
+SESSION_MARK = "homeroom-session.sha256"  # in the profile: the export it last loaded, so it loads each one once
 NAV_TIMEOUT_MS = 60_000
 API_TIMEOUT_MS = 30_000
 
@@ -85,7 +105,9 @@ class SignInExpired(XboxError):
     """The saved Microsoft sign-in no longer works."""
 
     def __init__(self):
-        super().__init__(f"the Microsoft sign-in expired; run {LOGIN_COMMAND} and sign in as the family organizer")
+        super().__init__(f"the Microsoft sign-in expired; run {LOGIN_COMMAND} and sign in as the family organizer "
+                         f"(for a server, do that on a machine with a display, run {EXPORT_COMMAND} there, and "
+                         "redeploy with --update-secrets)")
 
 
 # ---- Usage data ----
@@ -469,9 +491,9 @@ def user_agent(version, platform=None):
 
 
 def chrome_channel(platform=None):
-    """"chrome" when Google Chrome is installed where Playwright looks for it, else None for the bundled Chromium."""
+    """"chrome" when Google Chrome is installed where Playwright looks for it, else "chromium" for Playwright's."""
     path = CHROME_PATHS.get(platform or sys.platform)
-    return "chrome" if path and pathlib.Path(path).exists() else None
+    return "chrome" if path and pathlib.Path(path).exists() else "chromium"
 
 
 def installed_user_agent(playwright, channel):
@@ -490,12 +512,128 @@ def installed_user_agent(playwright, channel):
 def launch(playwright, headless):
     PROFILE.mkdir(parents=True, exist_ok=True)
     channel = chrome_channel()
-    if channel is None:
-        log.info("Google Chrome isn't installed, so using Playwright's bundled Chromium")
+    if channel == "chromium":
+        log.info("Google Chrome isn't installed, so using Playwright's Chromium")
     return playwright.chromium.launch_persistent_context(
         str(PROFILE), channel=channel, headless=headless, viewport={"width": 1280, "height": 900},
         user_agent=installed_user_agent(playwright, channel) if headless else None,
         args=["--disable-blink-features=AutomationControlled"], timeout=NAV_TIMEOUT_MS)
+
+
+# ---- The saved sign-in, for a server ----
+
+def session_cookies(cookies):
+    """The cookies from a storage state that belong to SESSION_DOMAINS or their subdomains."""
+    def wanted(domain):
+        host = domain.lstrip(".").lower()
+        return any(host == d or host.endswith("." + d) for d in SESSION_DOMAINS)
+    return [c for c in cookies if wanted(str(c.get("domain") or ""))]
+
+
+def encode_session(cookies):
+    """The cookies as one line of base64 (gzipped JSON), which fits any secret store."""
+    raw = json.dumps(cookies, separators=(",", ":"), sort_keys=True).encode()
+    return base64.b64encode(gzip.compress(raw, mtime=0)).decode()
+
+
+def decode_session(value):
+    """encode_session's cookies back. Raises XboxError when the secret isn't one."""
+    try:
+        cookies = json.loads(gzip.decompress(base64.b64decode(value, validate=True)))
+    except (binascii.Error, OSError, EOFError, ValueError, zlib.error):
+        cookies = None
+    if not (isinstance(cookies, list) and cookies
+            and all(isinstance(c, dict) and {"name", "value", "domain"} <= c.keys() for c in cookies)):
+        raise XboxError(f"the {SESSION_SECRET} secret isn't a saved sign-in; run {EXPORT_COMMAND} on a signed-in "
+                        "machine and redeploy with --update-secrets")
+    return cookies
+
+
+def session_digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def mark_loaded(value, profile=None):
+    (profile or PROFILE).joinpath(SESSION_MARK).write_text(session_digest(value) + "\n")
+
+
+def import_session(context, profile=None):
+    """Load the xbox-session secret's cookies into the profile, unless this export was loaded already. Returns the
+    secret when it loaded one, for mark_loaded() once the sign-in has worked and the browser has closed; until then a
+    crash or a failed sign-in leaves the export to load again. After that the profile keeps whatever Microsoft
+    refreshes, and a later export replaces it."""
+    profile = profile or PROFILE
+    try:
+        if not keychain.exists(SESSION_SECRET):
+            return None
+        value = keychain.secret(SESSION_SECRET)
+    except keychain.SecretError as err:
+        log.warning(f"couldn't read the {SESSION_SECRET} secret: {err}")
+        return None
+    mark = profile / SESSION_MARK
+    if mark.exists() and mark.read_text().strip() == session_digest(value):
+        return None
+    cookies = decode_session(value)
+    context.add_cookies(cookies)
+    log.info(f"loaded the saved Microsoft sign-in ({len(cookies)} cookies) from the {SESSION_SECRET} secret")
+    return value
+
+
+def mark_current(profile=None):
+    """Mark the xbox-session secret, if there is one, as loaded: after a sign-in here, so a fresh sign-in isn't
+    replaced by an older export."""
+    try:
+        if keychain.exists(SESSION_SECRET):
+            mark_loaded(keychain.secret(SESSION_SECRET), profile)
+    except keychain.SecretError as err:
+        log.warning(f"couldn't read the {SESSION_SECRET} secret: {err}")
+
+
+def store_session(value):
+    """Write the xbox-session secret here: the Keychain on a Mac, lookout's private file store elsewhere."""
+    if not machine.is_mac():
+        keychain.store(SESSION_SECRET, value)
+        return
+    # `security -i` would keep the value off the command line but cuts lines at 4 KB, so for the moment `security`
+    # runs, `ps` shows the value to any account on this Mac. The README's Duolingo token commands do the same.
+    result = subprocess.run([keychain.SECURITY, "add-generic-password", "-U", "-a", getpass.getuser(),
+                             "-s", SESSION_SECRET, "-w", value], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise XboxError(f"couldn't store the {SESSION_SECRET} Keychain item: {result.stderr.strip() or 'no output'}")
+    keychain.secret.cache_clear()
+
+
+def save_session(cookies, profile=None):
+    """Store the cookies as the xbox-session secret and mark them loaded here, so this machine's profile never takes
+    its own export back over cookies Microsoft has refreshed since. Returns the cookie count."""
+    value = encode_session(cookies)
+    store_session(value)
+    mark_loaded(value, profile)
+    return len(cookies)
+
+
+def export_session():
+    """Save the profile's Microsoft sign-in as the xbox-session secret. Returns the exit code."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        context = launch(p, headless=True)
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+            page.goto(FAMILY, wait_until="networkidle", timeout=NAV_TIMEOUT_MS)
+            if not signed_in(page.url):
+                print(f"Not signed in here; run {LOGIN_COMMAND} first.", file=sys.stderr)
+                return 1
+            cookies = session_cookies(context.storage_state()["cookies"])
+        finally:
+            context.close()
+    if not cookies:
+        print("The profile has no Microsoft cookies to save.", file=sys.stderr)
+        return 1
+    count = save_session(cookies)
+    print(f"Saved the Microsoft sign-in ({count} cookies) as the {SESSION_SECRET} secret in {keychain.where()}.\n"
+          "Send it to a server with: .venv/bin/lookout deploy <host> --job xbox --update-secrets")
+    return 0
 
 
 def api_get(page, path):
@@ -536,7 +674,9 @@ class Live:
         try:
             with sync_playwright() as p:
                 context = launch(p, headless=True)
+                loaded = None
                 try:
+                    loaded = import_session(context)
                     page = context.pages[0] if context.pages else context.new_page()
                     page.set_default_timeout(NAV_TIMEOUT_MS)
                     page.goto(FAMILY, wait_until="networkidle", timeout=NAV_TIMEOUT_MS)
@@ -549,12 +689,14 @@ class Live:
                             continue
                         report = api_get(page, f"/family/api/xbox/app-limits/app-report-v3?childId={member['puid']}&timeZone={zone}")
                         children.append({"first_name": member["firstName"], "puid": member["puid"], "report": report.get("data") or {}})
-                    return children
                 finally:
                     try:
                         context.close()
                     except PlaywrightError as err:
                         log.warning(f"closing the browser failed ({str(err).splitlines()[0] if str(err) else err})")
+                if loaded:  # the sign-in worked, and closing wrote the cookies into the profile
+                    mark_loaded(loaded)
+                return children
         except PlaywrightError as err:
             raise Transient((str(err).splitlines() or [type(err).__name__])[0]) from None
 
@@ -574,9 +716,12 @@ def login():
             input("Sign in as the family organizer in the Chrome window (tick 'Stay signed in'), wait until the family "
                   "page shows, then press Return here: ")
             where = page.url.split("?")[0]
-            print("Signed in." if signed_in(page.url) else f"Not signed in yet (the window is at {where}).")
+            ok = signed_in(page.url)
+            print("Signed in." if ok else f"Not signed in yet (the window is at {where}).")
         finally:
             context.close()
+    if ok:
+        mark_current()
 
 
 # ---- The run ----
@@ -638,10 +783,12 @@ def load_config():
 
 
 def run(command=None, *, dry_run=False, now=False):
-    """The job, or `login` or `fetch`. Returns the exit code."""
+    """The job, or `login`, `export-session`, or `fetch`. Returns the exit code."""
     if command == "login":
         login()
         return 0
+    if command == "export-session":
+        return export_session()
 
     def body():
         cfg = load_config()

@@ -197,7 +197,8 @@ class FakeChromium:
 
 
 class BrowserChoiceTest(unittest.TestCase):
-    """Linux on ARM has no Google Chrome, so the job falls back to Playwright's bundled Chromium there."""
+    """A server or Linux on ARM has no Google Chrome, so the job falls back to Playwright's Chromium there, in its
+    "chromium" channel: the default headless shell gets an HTTP/2 reset from Microsoft."""
 
     def launch_with(self, chrome_installed, platform):
         tmp = pathlib.Path(tempfile.mkdtemp())
@@ -210,10 +211,10 @@ class BrowserChoiceTest(unittest.TestCase):
             kx.launch(playwright, headless=True)
         return playwright.chromium
 
-    def test_without_chrome_both_launches_use_the_bundled_chromium_and_a_linux_user_agent(self):
+    def test_without_chrome_both_launches_use_full_chromium_not_the_headless_shell_and_a_linux_user_agent(self):
         chromium = self.launch_with(chrome_installed=False, platform="linux")
-        self.assertIsNone(chromium.launches[0]["channel"])
-        self.assertIsNone(chromium.persistent[0]["channel"])
+        self.assertEqual(chromium.launches[0]["channel"], "chromium")
+        self.assertEqual(chromium.persistent[0]["channel"], "chromium")
         agent = chromium.persistent[0]["user_agent"]
         self.assertIn("X11; Linux x86_64", agent)
         self.assertIn("Chrome/143.0.7499.4 Safari", agent)
@@ -223,6 +224,131 @@ class BrowserChoiceTest(unittest.TestCase):
         self.assertEqual(chromium.launches[0]["channel"], "chrome")
         self.assertEqual(chromium.persistent[0]["channel"], "chrome")
         self.assertIn("Macintosh", chromium.persistent[0]["user_agent"])
+
+
+def cookie(domain, name="c", value="v"):
+    return {"name": name, "value": value, "domain": domain, "path": "/", "expires": -1, "httpOnly": True,
+            "secure": True, "sameSite": "None"}
+
+
+class FakePage:
+    def __init__(self, lands_on):
+        self.url = None
+        self.lands_on = lands_on
+
+    def set_default_timeout(self, ms):
+        pass
+
+    def goto(self, url, **kwargs):
+        self.url = self.lands_on
+
+    def evaluate(self, script, args):
+        return {"status": 200, "body": {"members": []}}
+
+
+class FakeContext:
+    def __init__(self, lands_on=kx.FAMILY):
+        self.added, self.closed = [], False
+        self.pages = [FakePage(lands_on)]
+
+    def add_cookies(self, cookies):
+        self.added.append(cookies)
+
+    def close(self):
+        self.closed = True
+
+
+class SavedSessionTest(unittest.TestCase):
+    """A server borrows the sign-in: export on a signed-in machine, the secret travels, the server loads it once."""
+
+    def setUp(self):
+        self.profile = pathlib.Path(tempfile.mkdtemp())
+        self.store = {}
+        patches = [mock.patch.object(kx.keychain, "exists", lambda name: name in self.store),
+                   mock.patch.object(kx.keychain, "secret", lambda name: self.store[name]),
+                   mock.patch.object(kx, "store_session", lambda value: self.store.update({kx.SESSION_SECRET: value}))]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def export(self, cookies):
+        """An export made on another machine: the secret changes, this profile's mark doesn't."""
+        self.store[kx.SESSION_SECRET] = kx.encode_session(cookies)
+
+    def test_only_microsoft_sign_in_cookies_are_exported(self):
+        cookies = [cookie(".account.microsoft.com"), cookie("login.live.com"), cookie(".login.microsoftonline.com"),
+                   cookie(".microsoft.com"), cookie(".bing.com"), cookie(".rubiconproject.com"),
+                   cookie("notmicrosoft.com"), cookie(".live.com.example.net")]
+        kept = [c["domain"] for c in kx.session_cookies(cookies)]
+        self.assertEqual(kept, [".account.microsoft.com", "login.live.com", ".login.microsoftonline.com", ".microsoft.com"])
+
+    def fetch(self, context):
+        """Live._once against a fake browser: the real load, sign-in check, close, and mark."""
+        sync_api = mock.Mock(Error=type("PlaywrightError", (Exception,), {}),
+                             sync_playwright=lambda: contextlib.nullcontext(mock.Mock()))
+        with mock.patch.dict(kx.sys.modules, {"playwright": mock.Mock(sync_api=sync_api), "playwright.sync_api": sync_api}), \
+                mock.patch.object(kx, "launch", return_value=context), mock.patch.object(kx, "PROFILE", self.profile):
+            return kx.Live(CFG, sleep=lambda s: None)._once()
+
+    def test_the_server_loads_an_export_once_and_then_keeps_its_own_refreshed_cookies(self):
+        sign_in = [cookie(".login.live.com", f"c{n}", "x" * 300) for n in range(40)]
+        self.export(sign_in)
+        first = FakeContext()
+        self.assertEqual(self.fetch(first), [])
+        self.assertEqual(first.added, [sign_in])
+        later = FakeContext()  # next week's run, same secret
+        self.fetch(later)
+        self.assertEqual(later.added, [])
+
+    def test_a_sign_in_that_fails_leaves_the_export_to_load_again(self):
+        self.export([cookie(".live.com")])
+        context = FakeContext(lands_on="https://login.live.com/oauth20_authorize.srf")
+        with self.assertRaises(kx.SignInExpired):
+            self.fetch(context)
+        self.assertTrue(context.closed)
+        self.assertFalse((self.profile / kx.SESSION_MARK).exists())
+        self.fetch(retry := FakeContext())
+        self.assertEqual(len(retry.added), 1)
+
+    def test_a_new_export_is_loaded_over_the_old_one(self):
+        self.export([cookie(".live.com", value="old")])
+        self.fetch(FakeContext())
+        self.export([cookie(".live.com", value="new")])
+        context = FakeContext()
+        self.fetch(context)
+        self.assertEqual(context.added[0][0]["value"], "new")
+
+    def test_the_exporting_machine_never_loads_its_own_export_back(self):
+        kx.save_session([cookie(".live.com")], self.profile)
+        context = FakeContext()
+        self.fetch(context)
+        self.assertEqual(context.added, [])
+
+    def test_a_sign_in_here_keeps_an_older_export_from_replacing_it(self):
+        self.export([cookie(".live.com", value="older")])
+        kx.mark_current(self.profile)  # what `xbox login` does after it signs in
+        context = FakeContext()
+        self.fetch(context)
+        self.assertEqual(context.added, [])
+
+    def test_no_secret_means_the_profile_is_used_as_it_is(self):
+        context = FakeContext()
+        self.fetch(context)
+        self.assertEqual(context.added, [])
+        self.assertFalse((self.profile / kx.SESSION_MARK).exists())
+
+    def test_a_secret_that_isnt_an_export_fails_with_the_export_command_and_closes_the_browser(self):
+        corrupt = bytearray(kx.gzip.compress(b"[" + b'{"name": "c"},' * 200 + b"{}]"))
+        corrupt[20:40] = b"\xff" * 20  # a gzip header over a broken deflate body
+        for value in ("pasted-a-password", kx.base64.b64encode(kx.gzip.compress(b'{"cookies": []}')).decode(),
+                      kx.base64.b64encode(bytes(corrupt)).decode()):
+            self.store[kx.SESSION_SECRET] = value
+            context = FakeContext()
+            with self.assertRaises(kx.XboxError) as caught:
+                self.fetch(context)
+            self.assertIn(kx.EXPORT_COMMAND, str(caught.exception))
+            self.assertTrue(context.closed)
+            self.assertFalse((self.profile / kx.SESSION_MARK).exists())
 
 
 class RosterTest(unittest.TestCase):

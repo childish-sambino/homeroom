@@ -34,6 +34,7 @@ class DispatchTest(unittest.TestCase):
                                       (["xbox", "--dry-run"], None, dict(dry_run=True, now=False)),
                                       (["xbox", "--now"], None, dict(dry_run=False, now=True)),
                                       (["xbox", "login"], "login", dict(dry_run=False, now=False)),
+                                      (["xbox", "export-session"], "export-session", dict(dry_run=False, now=False)),
                                       (["xbox", "fetch"], "fetch", dict(dry_run=False, now=False)),
                                       (["xbox", "fetch", "--dry-run"], "fetch", dict(dry_run=True, now=False))):
             duolingo, xbox = self.dispatch(argv)

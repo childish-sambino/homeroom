@@ -15,8 +15,9 @@ def parser():
 
     xbox = commands.add_parser("xbox", help="the weekly Xbox summary",
                                description="Email the weekly Xbox summary: per kid, the games played each day and for how long.")
-    xbox.add_argument("command", nargs="?", choices=("login", "fetch"),
-                      help="login: sign in once; fetch: print the week's minutes; none: the job run")
+    xbox.add_argument("command", nargs="?", choices=("login", "export-session", "fetch"),
+                      help="login: sign in once; export-session: save the sign-in as a secret for a server; "
+                           "fetch: print the week's minutes; none: the job run")
     xbox.add_argument("--dry-run", action="store_true", help="print the email and write an HTML preview; send and save nothing")
     xbox.add_argument("--now", action="store_true",
                       help="send the latest Saturday's week now, regardless of the time or an earlier send")

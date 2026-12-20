@@ -2,7 +2,7 @@
 
 Homeroom emails parents two things about their kids' screen time. Each afternoon it sends a Duolingo check for each kid: did they finish the day's new language lessons, and if not, who to nudge. Each Saturday morning it sends an Xbox summary: the games each kid played every day of the past week, and for how long.
 
-It runs on a Mac as two background jobs, set up with [lookout](https://github.com/childish-sambino/lookout).
+It runs as two background jobs on a Mac or a Linux server, set up with [lookout](https://github.com/childish-sambino/lookout).
 
 ## What the emails say
 
@@ -28,9 +28,9 @@ lookout runs interval agents only, so each job wakes on a timer (every 5 minutes
 
 ## Requirements
 
-- macOS, because the jobs run under launchd and the secrets live in the Keychain.
+- macOS, where the jobs run under launchd and the secrets live in the Keychain, or Linux through `lookout deploy` (systemd user timers, secrets in lookout's private file store).
 - Python 3.10 or later and [uv](https://docs.astral.sh/uv/) (or any way to make a venv).
-- A browser for the Xbox email: Google Chrome if it's installed, otherwise Playwright's bundled Chromium (`.venv/bin/playwright install --with-deps chromium`; Google ships no Chrome for Linux on ARM). The user agent matches the platform the job runs on.
+- A browser for the Xbox email: Google Chrome if it's installed, otherwise Playwright's Chromium in Chrome's own headless mode (`.venv/bin/playwright install --with-deps chromium`; Google ships no Chrome for Linux on ARM). Playwright's default headless shell doesn't work, because Microsoft resets its connections. The user agent matches the platform the job runs on.
 - A Gmail account with an app password, to send from.
 - A Microsoft family organizer account, for the Xbox email.
 
@@ -75,12 +75,24 @@ Everything private goes in `data/` in the clone (gitignored). The scheduled jobs
    ```
    If the Duolingo job's first run of the day comes after the send time, that day is skipped, since every kid would read zero lessons.
 
+## Running the Xbox email on a server
+
+A browser profile only opens on the machine that made it, so a server with no display borrows the sign-in from one that has it. On the signed-in machine:
+
+```sh
+.venv/bin/homeroom xbox export-session
+.venv/bin/lookout deploy <host> --job xbox --update-secrets
+```
+
+The first saves the profile's Microsoft cookies as the `xbox-session` secret, and the deploy copies it. The server's next run loads the cookies into its own profile and keeps whatever Microsoft refreshes after that. It loads each export once, so redeploying doesn't put old cookies back. When the server's sign-in expires, sign in again on the other machine with `xbox login`, then export and redeploy. Microsoft may email the organizer about a sign-in from a new location the first time the server uses it. To load the same export again, delete `data/xbox/chrome-profile/homeroom-session.sha256` on the server. A full `lookout deploy` without `--job` needs the secret too, so export before deploying.
+
 ## Commands
 
 ```sh
 homeroom duolingo [--dry-run] [--now]
 homeroom xbox [--dry-run] [--now]
 homeroom xbox login
+homeroom xbox export-session
 homeroom xbox fetch
 ```
 
@@ -91,6 +103,7 @@ homeroom xbox fetch
 | `--dry-run` | Fetch and print the subject and plain-text part at any time. Send nothing and save no state. The Xbox dry run also writes the HTML to `tmp/email-preview/xbox-weekly.html`. |
 | `--now` | Send now, whatever the time or whether it already went. It doesn't use up the scheduled send. For Xbox it sends the latest Saturday's week. |
 | `xbox login` | Open the browser to sign in to Microsoft. |
+| `xbox export-session` | Save the sign-in's Microsoft cookies as the `xbox-session` secret, for a server. |
 | `xbox fetch` | Print each kid's minutes per day and game as JSON. |
 
 ## Files
@@ -102,7 +115,7 @@ All in `data/`:
 | `config.json` | Your settings. |
 | `state.json`, `history.jsonl` | Duolingo's day baseline and send record, and one row per kid per day. |
 | `xbox-state.json`, `xbox/<saturday>.json` | Which Xbox weeks went out, and each sent week's minutes. |
-| `xbox/chrome-profile/` | The saved Microsoft sign-in. |
+| `xbox/chrome-profile/` | The saved Microsoft sign-in, and on a server which `xbox-session` export it last loaded. |
 | `duolingo.log`, `xbox.log` | The job logs. |
 
 ## Trying it against a copy of the data
@@ -120,7 +133,7 @@ The tests use synthetic data and touch no network, Keychain, or browser. They ru
 ## Caveats
 
 - Both data sources are unofficial. Duolingo's endpoints and Microsoft's family page can change without notice, and either job can break when they do.
-- It is built for macOS: launchd runs the jobs and the Keychain holds the tokens.
+- `xbox export-session` on a Mac hands the sign-in to `security` on the command line, so for the moment that runs, `ps` shows it to any account on the Mac. The Duolingo token commands above do the same.
 
 ## License
 
