@@ -1,0 +1,58 @@
+"""Tests for the `homeroom` command line and the import rules: how each subcommand's flags reach its run function,
+and that importing the xbox module never loads Playwright. Nothing launches a job, a browser, or touches the network.
+
+    python -m unittest discover -s tests -p 'test_cli.py' -v
+"""
+
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
+from homeroom import cli
+
+
+class DispatchTest(unittest.TestCase):
+    def dispatch(self, argv):
+        with mock.patch("homeroom.duolingo.run", return_value=0) as duolingo, \
+                mock.patch("homeroom.xbox.run", return_value=0) as xbox:
+            code = cli.main(argv)
+        self.assertEqual(code, 0)
+        return duolingo, xbox
+
+    def test_duolingo_flags_reach_its_run_and_never_start_xbox(self):
+        for argv, kwargs in ((["duolingo"], dict(dry_run=False, now=False)),
+                             (["duolingo", "--dry-run"], dict(dry_run=True, now=False)),
+                             (["duolingo", "--now"], dict(dry_run=False, now=True)),
+                             (["duolingo", "--dry-run", "--now"], dict(dry_run=True, now=True))):
+            duolingo, xbox = self.dispatch(argv)
+            duolingo.assert_called_once_with(**kwargs)
+            xbox.assert_not_called()
+
+    def test_xbox_flags_and_actions_reach_its_run_and_never_start_duolingo(self):
+        for argv, command, kwargs in ((["xbox"], None, dict(dry_run=False, now=False)),
+                                      (["xbox", "--dry-run"], None, dict(dry_run=True, now=False)),
+                                      (["xbox", "--now"], None, dict(dry_run=False, now=True)),
+                                      (["xbox", "login"], "login", dict(dry_run=False, now=False)),
+                                      (["xbox", "fetch"], "fetch", dict(dry_run=False, now=False)),
+                                      (["xbox", "fetch", "--dry-run"], "fetch", dict(dry_run=True, now=False))):
+            duolingo, xbox = self.dispatch(argv)
+            xbox.assert_called_once_with(command, **kwargs)
+            duolingo.assert_not_called()
+
+    def test_an_unknown_job_or_action_is_a_usage_error(self):
+        for argv in ([], ["kids"], ["xbox", "logout"], ["duolingo", "login"]):
+            with self.assertRaises(SystemExit) as caught, mock.patch("sys.stderr"):
+                cli.main(argv)
+            self.assertEqual(caught.exception.code, 2)
+
+
+class ImportTest(unittest.TestCase):
+    def test_importing_the_xbox_module_does_not_load_playwright(self):
+        code = "import sys, homeroom.xbox; sys.exit('playwright' in sys.modules)"
+        result = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

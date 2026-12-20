@@ -1,0 +1,24 @@
+# homeroom's two launchd jobs, for lookout (install, on/off, the Jobs page).
+
+[repo]
+label_prefix = "io.github.childish-sambino.homeroom"
+
+[jobs.duolingo]
+title = "Duolingo check"
+about = "Emails a daily Duolingo check at the configured send time (data/config.json): per kid, new language lessons toward the day's goal, XP, minutes, and streak. The agent runs every 5 minutes; it takes each day's baseline after midnight and sends once, doing nothing in between. A kid whose Keychain token (duolingo-token-<key>) is missing or rejected shows up in the email as needing a new one."
+
+[[jobs.duolingo.agents]]
+name = "duolingo"
+command = ["{python}", "-I", "-m", "homeroom", "duolingo"]
+interval = 300
+log = "data/duolingo.log"
+
+[jobs.xbox]
+title = "Xbox week"
+about = "Emails a weekly Xbox summary on the configured day and time (data/config.json, the xbox block): per kid, the games played each day and for how long over the previous Saturday through Friday. It reads Microsoft's family page in a headless Chrome on a saved sign-in (data/xbox/chrome-profile); when that sign-in expires the run fails and pushes, and `.venv/bin/homeroom xbox login` signs in again. The agent runs every 15 minutes, launches the browser only once the week is due, and retries a failing week at most once an hour."
+
+[[jobs.xbox.agents]]
+name = "xbox"
+command = ["{python}", "-I", "-m", "homeroom", "xbox"]
+interval = 900
+log = "data/xbox.log"

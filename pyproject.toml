@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "homeroom"
+version = "0.1.0"
+description = "A daily Duolingo check and a weekly Xbox summary for each kid, emailed to the parents"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "lookout @ git+https://github.com/childish-sambino/lookout",
+    "playwright",
+]
+
+[project.scripts]
+homeroom = "homeroom.cli:main"
+
+[tool.setuptools]
+packages = ["homeroom"]

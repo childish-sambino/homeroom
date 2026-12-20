@@ -1,0 +1,643 @@
+"""Email a weekly Xbox summary: per kid, which games were played each day and for how long.
+
+On send_day at send_at (Saturday 8:00 AM by default) the job emails the previous seven local days, Saturday through
+Friday. The email is HTML with a plain-text part. It opens with one sentence naming the most-played game and the
+biggest day, then a summary row per kid (week total, daily average, top game), then a section per kid: a bar for each
+day, the games with their week totals, and a day-by-day list. The recipients and the schedule are the "xbox" block
+in data/config.json (gitignored), next to the Duolingo settings it shares: `from`, `timezone`, and the kids. A
+kid whose Microsoft first name differs from `name` has an `xbox_name`; a child on the family roster with no match is
+still included under the Microsoft first name.
+
+Microsoft has no public API for this, so the job drives the installed Google Chrome with Playwright, on a saved
+sign-in in its own profile (data/xbox/chrome-profile; HOMEROOM_XBOX_PROFILE names another for manual runs), and
+reads the same JSON account.microsoft.com/family loads for each child's app report. Playwright is imported only
+where a browser launches, so the rest of the module loads without it. Once a week the saved sign-in is used headlessly; when it has
+expired the run fails with the login command, which pushes once a day.
+
+lookout only runs interval agents, so the agent runs every 15 minutes and this module decides what to do:
+  - Before this week's send time, or after the week was sent: exit without launching a browser.
+  - At or after send time, within a few days of it (a Mac asleep Saturday morning sends on wake): fetch, build, send,
+    record the week in data/xbox-state.json, and keep the week's minutes in data/xbox/<saturday>.json.
+    A failing week retries at most once an hour.
+The report covers the current and previous Sunday-to-Saturday weeks, so a late send is missing the Saturday at the
+start of its window; the email shows that day as "No data".
+
+Usage:
+    .venv/bin/python -I -m homeroom xbox login      # one time: sign in as the family organizer
+    .venv/bin/python -I -m homeroom xbox fetch      # print each kid's minutes per day and game, as JSON
+    .venv/bin/python -I -m homeroom xbox            # what the launchd agent runs
+    .venv/bin/python -I -m homeroom xbox --dry-run  # fetch, print the subject and plain text, write the HTML to
+                                                    # tmp/email-preview/xbox-weekly.html; send and save nothing,
+                                                    # whatever the day
+    .venv/bin/python -I -m homeroom xbox --now      # send the latest Saturday's week now, whatever the time or
+                                                    # whether it already went
+    .venv/bin/lookout install xbox                  # run every 15 minutes via launchd
+"""
+
+import datetime
+import html
+import json
+import re
+import sys
+import time
+import urllib.parse
+from zoneinfo import ZoneInfo
+
+from lookout import joblog, jsonfile
+
+from homeroom.config import load_config as load_kids_config
+from homeroom.mail import FONT, PATH_GREEN, SLATE, TRACK, MailAttempted, page_html, send_mail, td
+from homeroom.paths import CONFIG, PREVIEW, PROFILE, WEEKS, XBOX_JOB, XBOX_LOG, XBOX_STATE as STATE
+from homeroom.retry import KidError, Transient, with_retries
+
+log = joblog.get(__name__)
+
+FAMILY = "https://account.microsoft.com/family/home"
+# Headless Chrome's own user agent says "HeadlessChrome", which Microsoft's front door resets with an HTTP/2 error,
+# so the job sends a normal Chrome one, built from the installed Chrome's version (the fallback's when it can't read it).
+USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/{version} Safari/537.36")
+FALLBACK_VERSION = "159.0.8154.108"
+LOGIN_COMMAND = ".venv/bin/homeroom xbox login"
+NAV_TIMEOUT_MS = 60_000
+API_TIMEOUT_MS = 30_000
+
+ATTEMPT_EVERY = datetime.timedelta(hours=1)  # between browser launches for a week that keeps failing
+CATCH_UP = datetime.timedelta(days=3)  # a week not sent within this long of its send time is skipped
+KEEP_WEEKS = 12  # weeks of send history kept in the state file
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+UTC = datetime.timezone.utc
+
+
+class XboxError(Exception):
+    """The usage couldn't be fetched."""
+
+
+class SignInExpired(XboxError):
+    """The saved Microsoft sign-in no longer works."""
+
+    def __init__(self):
+        super().__init__(f"the Microsoft sign-in expired; run {LOGIN_COMMAND} and sign in as the family organizer")
+
+
+# ---- Usage data ----
+
+TIMESPAN = re.compile(r"^(?:(\d+)\.)?(\d+):(\d{2}):(\d{2})(?:\.(\d+))?$")
+
+
+def parse_timespan(text):
+    """Seconds in a .NET TimeSpan string: [d.]HH:MM:SS[.fffffff]."""
+    match = TIMESPAN.match(str(text).strip())
+    if not match:
+        raise ValueError(f"not a duration: {text!r}")
+    days, hours, minutes, seconds, fraction = match.groups()
+    return (int(days or 0) * 86400 + int(hours) * 3600 + int(minutes) * 60 + int(seconds)
+            + (float(f"0.{fraction}") if fraction else 0.0))
+
+
+def window_dates(saturday):
+    """The seven days ending the day before `saturday`, oldest first (Saturday through Friday)."""
+    return [saturday - datetime.timedelta(days=n) for n in range(7, 0, -1)]
+
+
+def game_names(data):
+    """Display names by app id across both report weeks. An id that has none maps to nothing."""
+    names = {}
+    for key in ("previousWeekUsage", "currentWeekUsage"):
+        for app in (data.get(key) or {}).get("applications") or []:
+            name = " ".join(str(app.get("displayName") or app.get("appName") or "").split())
+            if name:
+                for app_id in (app.get("appId"), app.get("preferredAppId")):
+                    if app_id:
+                        names[app_id] = name
+    return names
+
+
+def week_usage(data, window, tz):
+    """{date: {game: minutes}} for the local days of `window` that the two weeks of an app report cover. A day with
+    no play is {}; a day the report doesn't fully cover is left out, so the caller can tell it from a quiet one.
+
+    The report buckets by the offset in its `utcOffsetMinutes` (0 for this report, so UTC), and a daily bucket's
+    `date` is that offset's date, so a Chicago evening lands in the next day's bucket. Each hourly entry is moved to
+    UTC with that offset, then to `tz`, and summed under its local date; `tz` is a zone, not a fixed offset, so a
+    day that has a clock change works out. Time is summed per game name in seconds and rounded once, and a game
+    under half a minute is dropped."""
+    names = game_names(data)
+    wanted = set(window)
+    seconds, spans = {}, []
+    for key in ("previousWeekUsage", "currentWeekUsage"):
+        week = data.get(key)
+        if not week:
+            continue
+        offset = datetime.timedelta(minutes=week.get("utcOffsetMinutes") or 0)
+        first = datetime.date.fromisoformat(week["beginDate"][:10])
+        last = datetime.date.fromisoformat(week["endDate"][:10]) + datetime.timedelta(days=1)
+        spans.append((utc_midnight(first) - offset, utc_midnight(last) - offset))
+        for app in week.get("appUsage") or []:
+            name = names.get(app.get("preferredAppId")) or "An unnamed app"
+            for entry in app.get("dailyApplicationUsages") or []:
+                for hour in entry.get("hourlyApplicationUsages") or []:
+                    begun = datetime.datetime.fromisoformat(hour["dateTime"]).replace(tzinfo=UTC) - offset
+                    day = begun.astimezone(tz).date()
+                    if day in wanted:
+                        per_game = seconds.setdefault(day.isoformat(), {})
+                        per_game[name] = per_game.get(name, 0.0) + parse_timespan(hour["usage"])
+    covered = merge_spans(spans)
+    usage = {}
+    for day in window:
+        start = datetime.datetime.combine(day, datetime.time(), tzinfo=tz).astimezone(UTC)
+        end = datetime.datetime.combine(day + datetime.timedelta(days=1), datetime.time(), tzinfo=tz).astimezone(UTC)
+        if any(low <= start and end <= high for low, high in covered):
+            minutes = {name: round(secs / 60) for name, secs in seconds.get(day.isoformat(), {}).items()}
+            usage[day.isoformat()] = {name: m for name, m in minutes.items() if m > 0}
+    return usage
+
+
+def utc_midnight(day):
+    return datetime.datetime.combine(day, datetime.time(), tzinfo=UTC)
+
+
+def merge_spans(spans):
+    """The (start, end) spans with any that touch or overlap joined, so two back-to-back report weeks are one."""
+    merged = []
+    for low, high in sorted(spans):
+        if merged and low <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], high))
+        else:
+            merged.append((low, high))
+    return merged
+
+
+def xbox_name(kid):
+    return kid.get("xbox_name") or kid["name"]
+
+
+def collect(cfg, children, window):
+    """[{"name", "usage"}] for each child on the roster: the config name when a kid's `xbox_name` (or `name`) matches
+    the child's first name, else the roster first name."""
+    by_name = {xbox_name(k).casefold(): k["name"] for k in cfg["kids"]}
+    tz = ZoneInfo(cfg["timezone"])
+    kids = []
+    for child in children:
+        first = " ".join(str(child["first_name"]).split())
+        kids.append({"name": by_name.get(first.casefold(), first),
+                     "usage": week_usage(child["report"], window, tz)})
+    return kids
+
+
+# ---- The week ----
+
+def kid_week(kid, window):
+    """One kid's week from collect()'s {"name", "usage"}: a row per day (`known` is False for a day the report didn't
+    cover), the games with week totals, and the headline numbers."""
+    days, games = [], {}
+    for day in window:
+        played = kid["usage"].get(day.isoformat())
+        ranked = sorted((played or {}).items(), key=lambda g: (-g[1], g[0]))
+        days.append({"date": day, "known": played is not None, "games": ranked, "total": sum(m for _, m in ranked)})
+        for name, minutes in ranked:
+            games[name] = games.get(name, 0) + minutes
+    ranked_games = sorted(games.items(), key=lambda g: (-g[1], g[0]))
+    total = sum(d["total"] for d in days)
+    known = sum(1 for d in days if d["known"])
+    return {"name": kid["name"], "days": days, "games": ranked_games, "total": total,
+            "average": round(total / known) if known else 0, "top": ranked_games[0] if ranked_games else None}
+
+
+def ordered(weeks):
+    """Most time first; ties by name."""
+    return sorted(weeks, key=lambda w: (-w["total"], w["name"].casefold()))
+
+
+def biggest_day(weeks):
+    """(kid week, day) with the most minutes across everyone; the first of a tie. None when nobody played."""
+    best = None
+    for week in weeks:
+        for day in week["days"]:
+            if day["total"] > 0 and (best is None or day["total"] > best[1]["total"]):
+                best = (week, day)
+    return best
+
+
+def game_totals(weeks):
+    totals = {}
+    for week in weeks:
+        for name, minutes in week["games"]:
+            totals[name] = totals.get(name, 0) + minutes
+    return sorted(totals.items(), key=lambda g: (-g[1], g[0]))
+
+
+def minutes_text(minutes):
+    hours, rest = divmod(int(minutes), 60)
+    if not hours:
+        return f"{rest} min"
+    return f"{hours} h" if not rest else f"{hours} h {rest} min"
+
+
+def hours_text(minutes):
+    """Subject-line time: minutes under an hour, else hours to the nearest half."""
+    if 0 < minutes < 60:
+        return f"{minutes} min"
+    halves = int(minutes / 30 + 0.5)
+    return f"{halves // 2} h" if halves % 2 == 0 else f"{halves / 2:g} h"
+
+
+def day_label(day):
+    return WEEKDAYS[day.weekday()][:3]
+
+
+def date_range(window):
+    first, last = window[0], window[-1]
+    start = f"{MONTHS[first.month - 1]} {first.day}"
+    end = str(last.day) if first.month == last.month else f"{MONTHS[last.month - 1]} {last.day}"
+    return f"{start}–{end}"
+
+
+def headline(weeks):
+    totals = game_totals(weeks)
+    if not totals:
+        return "No Xbox play this week."
+    top, minutes = totals[0]
+    everything = sum(m for _, m in totals)
+    first = f"{top} was most of the week." if minutes * 2 > everything else f"{top} was the most played game."
+    week, day = biggest_day(weeks)
+    return f"{first} {week['name']}’s biggest day was {WEEKDAYS[day['date'].weekday()]} at {minutes_text(day['total'])}."
+
+
+def subject_line(weeks, window):
+    prefix = f"Xbox week of {date_range(window)}: "
+    if not any(w["total"] for w in weeks):
+        return prefix + "no Xbox"
+    return prefix + ", ".join(f"{w['name']} {hours_text(w['total'])}" for w in weeks)
+
+
+def day_text(day):
+    if not day["known"]:
+        return "No data"
+    if not day["games"]:
+        return "No Xbox"
+    return ", ".join(f"{name} {minutes_text(m)}" for name, m in day["games"])
+
+
+def day_html(day):
+    """day_text with each duration kept on one line, so a wrapped list never strands a lone "min"."""
+    if not day["known"] or not day["games"]:
+        return html.escape(day_text(day))
+    return ", ".join(f'{html.escape(name)} <span style="white-space:nowrap">{minutes_text(m)}</span>' for name, m in day["games"])
+
+
+def top_text(week):
+    return week["top"][0] if week["top"] else "No Xbox"
+
+
+# ---- Email ----
+
+def build_text(weeks, window, lead):
+    lines = [lead, "", f"WEEK OF {date_range(window).upper()}"]
+    for w in weeks:
+        lines.append(f"{w['name']}: {minutes_text(w['total'])}, {minutes_text(w['average'])} a day, most played {top_text(w)}")
+    for w in weeks:
+        lines += ["", w["name"].upper(), "  Days"]
+        lines += [f"    {day_label(d['date'])}  {minutes_text(d['total']) if d['known'] else 'No data'}" for d in w["days"]]
+        lines.append("  Games this week")
+        lines += [f"    {name}  {minutes_text(m)}" for name, m in w["games"]] or ["    No Xbox"]
+        lines.append("  Day by day")
+        lines += [f"    {day_label(d['date'])}  {day_text(d)}" for d in w["days"]]
+    return "\n".join(lines) + "\n"
+
+
+def bar_percent(minutes, scale):
+    """A bar's width as a whole percent of the longest one; 0 for no play, and at least 3 so a short day shows."""
+    if minutes <= 0 or scale <= 0:
+        return 0
+    return min(100, max(3, round(100 * minutes / scale)))
+
+
+TABLE = 'role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"'
+
+
+def bar_html(percent):
+    if not percent:  # an empty outline, so a quiet day reads as a day and not a gap
+        return (f'<table {TABLE}><tr><td width="10" height="10" style="width:10px;height:10px;border:1px solid {TRACK};'
+                f'border-radius:6px;font-size:0;line-height:0">&nbsp;</td><td>&nbsp;</td></tr></table>')
+    fill = (f'<td width="{percent}%" height="10" style="width:{percent}%;height:10px;background-color:{PATH_GREEN};'
+            f'border-radius:3px;font-size:0;line-height:0">&nbsp;</td>')
+    rest = '<td style="font-size:0;line-height:0">&nbsp;</td>' if percent < 100 else ""
+    return f"<table {TABLE}><tr>{fill}{rest}</tr></table>"
+
+
+def summary_html(weeks):
+    head = "padding:0 0 4px 0;font-size:12px;line-height:16px;color:" + SLATE
+    rows = ["<tr>" + td(head, "") + td(head + ";text-align:right;padding-left:12px", "Week")
+            + td(head + ";text-align:right;padding-left:12px", "Per day") + "</tr>"]
+    for w in weeks:
+        top = html.escape(top_text(w))
+        cell = f"padding:10px 0;border-top:1px solid {TRACK};vertical-align:top"
+        right = f"{cell};text-align:right;padding-left:12px;font-size:15px;line-height:22px;white-space:nowrap"
+        rows.append("<tr>"
+                    + td(cell, f'<div style="font-size:17px;line-height:22px;font-weight:600">{html.escape(w["name"])}</div>'
+                                f'<div style="font-size:14px;line-height:20px;color:{SLATE}">{top}</div>')
+                    + td(right + ";font-weight:600", minutes_text(w["total"]))
+                    + td(right + f";color:{SLATE}", minutes_text(w["average"])) + "</tr>")
+    return f'<table {TABLE} style="border-collapse:collapse;border-bottom:1px solid {TRACK}">{"".join(rows)}</table>'
+
+
+def kid_html(w, scale):
+    label = f"font-size:13px;line-height:20px;color:{SLATE}"
+    days = []
+    for d in w["days"]:
+        percent = bar_percent(d["total"], scale)
+        days.append("<tr>" + td(f"padding:3px 0;{label};width:34px", day_label(d["date"]))
+                    + td("padding:3px 0;vertical-align:middle", bar_html(percent) if d["known"] else "")
+                    + td(f"padding:3px 0 3px 10px;{label};text-align:right;white-space:nowrap;width:72px",
+                          minutes_text(d["total"]) if d["known"] else "No data") + "</tr>")
+    games = "".join("<tr>" + td("padding:2px 12px 2px 0;font-size:14px;line-height:20px", html.escape(name))
+                    + td("padding:2px 0;font-size:14px;line-height:20px;text-align:right;white-space:nowrap", minutes_text(m))
+                    + "</tr>" for name, m in w["games"])
+    if not games:
+        games = "<tr>" + td(f"padding:2px 0;font-size:14px;line-height:20px;color:{SLATE}", "No Xbox", 'colspan="2" ') + "</tr>"
+    by_day = "".join(
+        "<tr>" + td(f"padding:2px 0;vertical-align:top;{label};width:34px", day_label(d["date"]))
+        + td("padding:2px 0;font-size:14px;line-height:20px"
+              + (f";color:{SLATE}" if not d["games"] else ""), day_html(d)) + "</tr>"
+        for d in w["days"])
+    sub = f"padding:14px 0 4px 0;font-size:13px;line-height:18px;font-weight:600;color:{SLATE}"
+    return (
+        f'<table {TABLE} style="margin-top:28px"><tr>'
+        + td("padding:0 0 8px 0;font-size:17px;line-height:22px;font-weight:600", html.escape(w["name"]))
+        + td(f"padding:0 0 8px 0;font-size:15px;line-height:22px;text-align:right;color:{SLATE}", minutes_text(w["total"]))
+        + f'</tr></table><table {TABLE}>{"".join(days)}</table>'
+        + f'<div style="font-family:{FONT};{sub}">Games this week</div><table {TABLE}>{games}</table>'
+        + f'<div style="font-family:{FONT};{sub}">Day by day</div><table {TABLE}>{by_day}</table>')
+
+
+def build_html(weeks, lead):
+    scale = max((d["total"] for w in weeks for d in w["days"]), default=0)
+    return page_html(lead, summary_html(weeks) + "".join(kid_html(w, scale) for w in weeks))
+
+
+def build_email(kids, window):
+    """(subject, plain text, html) for a week. `kids` is collect()'s list."""
+    weeks = ordered([kid_week(k, window) for k in kids])
+    lead = headline(weeks)
+    return subject_line(weeks, window), build_text(weeks, window, lead), build_html(weeks, lead)
+
+
+# ---- Schedule ----
+
+def send_time(xbox):
+    return datetime.datetime.strptime(xbox["send_at"], "%H:%M").time()
+
+
+def latest_saturday(xbox, today):
+    """The most recent send_day on or before `today`."""
+    target = WEEKDAYS.index(xbox["send_day"])
+    return today - datetime.timedelta(days=(today.weekday() - target) % 7)
+
+
+def scheduled_week(xbox, now):
+    """(send day, its send time) for the latest send time that has passed."""
+    day = latest_saturday(xbox, now.date())
+    when = datetime.datetime.combine(day, send_time(xbox), tzinfo=now.tzinfo)
+    if when > now:
+        day -= datetime.timedelta(days=7)
+        when = datetime.datetime.combine(day, send_time(xbox), tzinfo=now.tzinfo)
+    return day, when
+
+
+def due_week(xbox, state, now):
+    """The send day whose email is due now, or None: the latest send time has passed, was within CATCH_UP, hasn't
+    gone out, and the browser wasn't launched for it in the last ATTEMPT_EVERY."""
+    day, when = scheduled_week(xbox, now)
+    if now - when > CATCH_UP:
+        return None
+    week = (state.get("weeks") or {}).get(day.isoformat()) or {}
+    if week.get("sent_at"):
+        return None
+    last = week.get("attempt_at")
+    if last and now - datetime.datetime.fromisoformat(last) < ATTEMPT_EVERY:
+        return None
+    return day
+
+
+def record(state, day, **fields):
+    weeks = state.setdefault("weeks", {})
+    weeks.setdefault(day.isoformat(), {}).update(fields)
+    for old in sorted(weeks)[:-KEEP_WEEKS]:
+        del weeks[old]
+
+
+# ---- Microsoft ----
+
+API_JS = """async ([path, ms]) => {
+  const tok = (document.querySelector('input[name="__RequestVerificationToken"]') || {}).value || null;
+  const headers = {'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'x-amc-jsonmode': 'CamelCase'};
+  if (tok) headers['__RequestVerificationToken'] = tok;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(path, {credentials: 'include', headers, signal: ctl.signal});
+    return {status: r.status, body: r.ok ? await r.json() : null};
+  } catch (e) {
+    return {status: 0, error: String(e)};
+  } finally {
+    clearTimeout(timer);
+  }
+}"""
+
+
+def signed_in(url):
+    """Whether a page URL is the family site, not a Microsoft sign-in page."""
+    parts = urllib.parse.urlparse(url)
+    return parts.hostname == "account.microsoft.com" and parts.path.startswith("/family")
+
+
+def user_agent(version):
+    """The normal Chrome user agent for a Chrome `version` like 159.0.8154.108; the fallback's when it isn't one."""
+    ok = re.fullmatch(r"\d+(\.\d+){3}", str(version or ""))
+    return USER_AGENT.format(version=version if ok else FALLBACK_VERSION)
+
+
+def installed_user_agent(playwright):
+    """user_agent() for the installed Chrome, read from a throwaway launch."""
+    try:
+        browser = playwright.chromium.launch(channel="chrome", headless=True, timeout=NAV_TIMEOUT_MS)
+        try:
+            return user_agent(browser.version)
+        finally:
+            browser.close()
+    except Exception as err:  # the real launch comes next and reports a missing Chrome properly
+        log.warning(f"couldn't read Chrome's version ({type(err).__name__}); using {FALLBACK_VERSION}")
+        return user_agent(None)
+
+
+def launch(playwright, headless):
+    PROFILE.mkdir(parents=True, exist_ok=True)
+    return playwright.chromium.launch_persistent_context(
+        str(PROFILE), channel="chrome", headless=headless, viewport={"width": 1280, "height": 900},
+        user_agent=installed_user_agent(playwright) if headless else None,
+        args=["--disable-blink-features=AutomationControlled"], timeout=NAV_TIMEOUT_MS)
+
+
+def api_get(page, path):
+    """The JSON at a family-site path, fetched from inside the page so it carries the page's cookies and token."""
+    result = page.evaluate(API_JS, [path, API_TIMEOUT_MS])
+    status = result["status"]
+    endpoint = path.split("?")[0]
+    if status == 200:
+        return result["body"]
+    if status in (401, 403):
+        raise SignInExpired()
+    if status == 0:
+        raise Transient(f"{endpoint}: {result.get('error') or 'network error'}")
+    if status == 429 or status >= 500:
+        raise Transient(f"{endpoint}: HTTP {status}")
+    raise XboxError(f"Microsoft answered HTTP {status} for {endpoint}")
+
+
+class Live:
+    """What tick() uses to reach the outside world."""
+
+    def __init__(self, cfg, sleep=time.sleep):
+        self.cfg = cfg
+        self.sleep = sleep
+
+    def fetch(self):
+        """[{"first_name", "puid", "report"}] for each child on the family roster, with a retry for a transient
+        failure."""
+        try:
+            return with_retries(self._once, "xbox fetch", attempts=2, sleep=self.sleep)
+        except KidError as err:  # with_retries' exhausted-retries error
+            raise XboxError(str(err)) from None
+
+    def _once(self):
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
+
+        zone = urllib.parse.quote(self.cfg["timezone"], safe="")
+        try:
+            with sync_playwright() as p:
+                context = launch(p, headless=True)
+                try:
+                    page = context.pages[0] if context.pages else context.new_page()
+                    page.set_default_timeout(NAV_TIMEOUT_MS)
+                    page.goto(FAMILY, wait_until="networkidle", timeout=NAV_TIMEOUT_MS)
+                    if not signed_in(page.url):
+                        raise SignInExpired()
+                    roster = api_get(page, "/family/api/roster")
+                    children = []
+                    for member in roster.get("members") or []:
+                        if not member.get("isChild"):
+                            continue
+                        report = api_get(page, f"/family/api/xbox/app-limits/app-report-v3?childId={member['puid']}&timeZone={zone}")
+                        children.append({"first_name": member["firstName"], "puid": member["puid"], "report": report.get("data") or {}})
+                    return children
+                finally:
+                    try:
+                        context.close()
+                    except PlaywrightError as err:
+                        log.warning(f"closing the browser failed ({str(err).splitlines()[0] if str(err) else err})")
+        except PlaywrightError as err:
+            raise Transient((str(err).splitlines() or [type(err).__name__])[0]) from None
+
+    def send(self, subject, text, html_body):
+        send_mail(dict(self.cfg, to=self.cfg["xbox"]["to"]), subject, text, html_body)
+
+
+def login():
+    """Open Chrome on the saved profile so the organizer can sign in; then report whether it worked."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        context = launch(p, headless=False)
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+            page.goto(FAMILY)
+            input("Sign in as the family organizer in the Chrome window (tick 'Stay signed in'), wait until the family "
+                  "page shows, then press Return here: ")
+            where = page.url.split("?")[0]
+            print("Signed in." if signed_in(page.url) else f"Not signed in yet (the window is at {where}).")
+        finally:
+            context.close()
+
+
+# ---- The run ----
+
+def raw_week(kids, window):
+    return {"window": [d.isoformat() for d in window], "kids": {k["name"]: k["usage"] for k in kids}}
+
+
+def tick(cfg, state_path, now, svc, *, force=False, dry_run=False, weeks_dir=WEEKS, preview=PREVIEW):
+    """One run. Returns the email's plain text when one was built, else None."""
+    xbox = cfg["xbox"]
+    state = jsonfile.load(state_path, {})
+    if force or dry_run:
+        day = latest_saturday(xbox, now.date())
+    else:
+        day = due_week(xbox, state, now)
+        if day is None:
+            return None
+        record(state, day, attempt_at=now.isoformat())
+        jsonfile.save(state_path, state, indent=None)
+    window = window_dates(day)
+    kids = collect(cfg, svc.fetch(), window)
+    if not kids:
+        raise XboxError("the family roster has no children")
+    subject, text, html_body = build_email(kids, window)
+    if dry_run:
+        preview.parent.mkdir(parents=True, exist_ok=True)
+        preview.write_text(html_body)
+        print(f"Subject: {subject}\nTo: {', '.join(xbox['to'])}\n\n{text}\nHTML preview: {preview}")
+        return text
+    if not force:
+        jsonfile.save(weeks_dir / f"{day.isoformat()}.json", raw_week(kids, window))
+    try:
+        svc.send(subject, text, html_body)
+    except MailAttempted as err:
+        if not force:
+            record(state, day, sent_at=now.isoformat())  # it may have gone out; a second copy is worse than a miss
+            jsonfile.save(state_path, state, indent=None)
+        log.error(f"sendmail failed and may or may not have delivered: {err}")
+        raise
+    if not force:
+        record(state, day, sent_at=now.isoformat())
+        jsonfile.save(state_path, state, indent=None)
+    log.info(f"sent: {subject}")
+    return text
+
+
+def load_config():
+    cfg = load_kids_config()
+    xbox = cfg.get("xbox")
+    if not isinstance(xbox, dict):
+        sys.exit(f"{CONFIG} has no 'xbox' block")
+    for key in ("to", "send_day", "send_at"):
+        if key not in xbox:
+            sys.exit(f"{CONFIG}: the 'xbox' block has no {key!r}")
+    if xbox["send_day"] not in WEEKDAYS:
+        sys.exit(f"{CONFIG}: xbox send_day must be a weekday name like 'Saturday'")
+    return cfg
+
+
+def run(command=None, *, dry_run=False, now=False):
+    """The job, or `login` or `fetch`. Returns the exit code."""
+    if command == "login":
+        login()
+        return 0
+
+    def body():
+        cfg = load_config()
+        moment = datetime.datetime.now(ZoneInfo(cfg["timezone"]))
+        svc = Live(cfg)
+        if command == "fetch":
+            window = window_dates(latest_saturday(cfg["xbox"], moment.date()))
+            kids = collect(cfg, svc.fetch(), window)
+            print(json.dumps({"window": [d.isoformat() for d in window],
+                              "kids": {k["name"]: k["usage"] for k in kids}}, indent=1, sort_keys=True))
+            return
+        tick(cfg, STATE, moment, svc, force=now, dry_run=dry_run)
+
+    job = joblog.Job("homeroom xbox", XBOX_LOG, title="Xbox week", log_hint=XBOX_JOB.rel(XBOX_LOG), quiet=True,
+                     dry_run=dry_run or command == "fetch")
+    return job.run(body)
