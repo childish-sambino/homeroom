@@ -4,8 +4,9 @@ It shows, top to bottom: the day's answer in a sentence and a row per kid (new l
 goal, minutes by subject, streak, and whether the evening push went out, counted the same way as the daily email and
 `homeroom duolingo lessons`), collapsible steps for any sign-in the fixer has to redo, the last three weeks of lessons
 and minutes from data/history.jsonl (three rows that start on the weekly email's send day), and the Xbox minutes of
-the last week the Saturday email sent (data/xbox/), with a note when the Microsoft sign-in expired. Nothing on the page sends email or changes a setting, and the server has no POST
-route.
+the week so far as of the xbox job's last refresh (when the xbox block has `refresh_at`) above the last week the
+Saturday email sent (data/xbox/), with a note when the Microsoft sign-in expired. Nothing on the page sends email or
+changes a setting, and the server has no POST route.
 
 The page is one file, homeroom/dashboard.html, and asks two endpoints. /api/today reads Duolingo, so its answer is
 kept in data/dashboard-cache.json for 2 minutes. Each refresh reads one small request per kid (courses and streak)
@@ -51,6 +52,7 @@ CACHE_FOR = datetime.timedelta(minutes=2)
 DEADLINE = 40  # seconds to wait for the kids' reads
 FULL_READ_EVERY = datetime.timedelta(minutes=15)  # a reused snapshot is read in full again after this long
 RECENT_WEEKS = 3
+SLOT_GRACE = datetime.timedelta(minutes=20)  # a refresh slot's fetch is late after this long (the job wakes every 15 minutes)
 COUNT_STARTS_BY = datetime.time(1, 0)  # the duolingo job takes the day's baseline soon after midnight
 
 Files = collections.namedtuple("Files", "state history xbox_state weeks cache")
@@ -266,13 +268,13 @@ def today(cfg, state, now, svc, cache=DASHBOARD_CACHE, deadline=DEADLINE):
         states = {card["state"] for card in cards}
         verdict_state = "done" if states == {"done"} else "togo" if "togo" in states else "unknown"
     last_good = now.isoformat()
-    check_text = f"Last check {kd.clock12(now)}"
+    check_text = f"Duolingo checked {kd.clock12(now)}"
     if outage:
         check_text = f"Duolingo didn’t answer at {kd.clock12(now)}"
         try:
             last_good = cached["last_good_at"]
             before = datetime.datetime.fromisoformat(last_good).astimezone(now.tzinfo)
-            check_text = f"Last good check {kd.clock12(before)}; Duolingo didn’t answer at {kd.clock12(now)}"
+            check_text = f"Duolingo last checked {kd.clock12(before)}; it didn’t answer at {kd.clock12(now)}"
         except (KeyError, TypeError, ValueError):
             last_good = None
     fixes = [token_fix(kid, fixer) for kid, card in zip(cfg["kids"], cards)
@@ -334,21 +336,32 @@ def recent_days(cfg, now, history_path):
             "range_text": week.date_range([first, today_]), "kids": kids}
 
 
-def xbox_week(cfg, weeks_dir):
-    """The newest saved Xbox week, with the same numbers as the Saturday email, or None when there is none. The
-    current week isn't stored until the Saturday run fetches it, and the page never signs in to Microsoft."""
-    if not cfg.get("xbox"):
-        return None
-    saved_files = sorted(weeks_dir.glob("[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].json"))
-    if not saved_files:
-        return None
+def refresh_times(cfg):
+    """The xbox block's refresh slots as "HH:MM" strings. A `refresh_at` that isn't a list of times means no week so
+    far, so the rest of the page still loads."""
     try:
-        saved = jsonfile.load(saved_files[-1])
-        window = [datetime.date.fromisoformat(d) for d in saved["window"]]
-        weeks = {n: kx.kid_week({"name": n, "usage": u}, window) for n, u in saved["kids"].items()}
-    except (ValueError, KeyError, TypeError, OSError) as err:
-        log.warning(f"couldn't read {saved_files[-1]}: {type(err).__name__}: {err}")
-        return None
+        return week.refresh_slots(cfg["xbox"])
+    except (ValueError, TypeError, AttributeError) as err:
+        log.warning(f"xbox refresh_at isn’t a list of HH:MM times ({err}); showing no Xbox week so far")
+        return []
+
+
+def read_xbox_state(path):
+    """The xbox job's state file as a dict; {} when there is no path, no file, or the file is broken."""
+    try:
+        return (jsonfile.load(path, {}) or {}) if path else {}
+    except ValueError:
+        return {}
+
+
+def xbox_card(cfg, saved, today=None):
+    """The page's numbers for one saved week (a data/xbox/<saturday>.json, already loaded): {"week_of", "kids"}. Each
+    kid's `total_percent` is against the most-played kid of this week alone; recent() puts both weeks on one scale.
+    Pass `today` (a date) for a week under way: a kid then reads "None yet" or "No report yet" with no play, and
+    carries `today_text` in place of a daily average. Raises ValueError, KeyError, or TypeError for a file that isn't
+    one."""
+    window = [datetime.date.fromisoformat(d) for d in saved["window"]]
+    weeks = {n: kx.kid_week({"name": n, "usage": u}, window) for n, u in saved["kids"].items()}
     names = [k["name"] for k in cfg["kids"] if k["name"] in weeks]
     names += sorted((n for n in weeks if n not in names), key=str.casefold)
     scale = max((m for w in weeks.values() for _, m in w["games"]), default=0)
@@ -356,54 +369,178 @@ def xbox_week(cfg, weeks_dir):
     kids = []
     for name in names:
         w = weeks[name]
-        kids.append({"name": name,
-                     "total_text": week.minutes_text(w["total"]) if w["total"] else "No Xbox",
-                     "average_text": f"{week.minutes_text(w['average'])} a day" if w["total"] else None,
-                     "total_percent": week.bar_percent(w["total"], top_total),
-                     "games": [{"name": g, "text": week.minutes_text(m), "percent": week.bar_percent(m, scale)}
-                               for g, m in w["games"]]})
+        kid = {"name": name, "total_minutes": w["total"], "none": not w["total"],
+               "total_text": week.minutes_text(w["total"]) if w["total"] else "No Xbox",
+               "average_text": f"{week.minutes_text(w['average'])} a day" if w["total"] else None,
+               "today_text": None,
+               "total_percent": week.bar_percent(w["total"], top_total),
+               "games": [{"name": g, "text": week.minutes_text(m), "percent": week.bar_percent(m, scale)}
+                         for g, m in w["games"]]}
+        if today is not None:
+            kid["average_text"] = None
+            if not w["total"]:
+                kid["total_text"] = "None yet" if any(d["known"] for d in w["days"]) else "No report yet"
+            day = next((d for d in w["days"] if d["date"] == today and d["known"]), None)
+            if day and day["total"] and len(window) > 1:  # on a one-day week it repeats the total
+                kid["today_text"] = f"today {week.minutes_text(day['total'])}"
+        kids.append(kid)
     return {"week_of": week.date_range(window), "kids": kids}
 
 
-def xbox_problem(cfg, now, xbox_state_path):
-    """A banner when the Saturday run found the Microsoft sign-in expired and the week can still be sent, else None."""
+def one_scale(*cards):
+    """Draw these cards' total bars against the same longest total, so a bar means the same minutes in each."""
+    top = max((k["total_minutes"] for card in cards for k in card["kids"]), default=0)
+    for card in cards:
+        for kid in card["kids"]:
+            kid["total_percent"] = week.bar_percent(kid["total_minutes"], top)
+
+
+def xbox_week(cfg, weeks_dir):
+    """The newest saved Xbox week the Saturday email sent, with the same numbers as the email, or None when there is
+    none; `sent_on` is the Saturday it went out. A file the refresh wrote (`partial`) is a week still under way, so it
+    isn't one. The page never signs in to Microsoft."""
     if not cfg.get("xbox"):
         return None
-    try:
-        weeks = (jsonfile.load(xbox_state_path, {}) or {}).get("weeks") or {}
-    except ValueError:
-        return None
-    if not weeks:
-        return None
-    day = max(weeks)
-    rec = weeks[day]
-    if rec.get("sent_at") or not rec.get("signin_expired"):
-        return None
-    saturday = datetime.date.fromisoformat(day)
-    due = datetime.datetime.combine(saturday, week.send_time(cfg["xbox"]), tzinfo=now.tzinfo)
-    if now - due > week.CATCH_UP:
-        return None
-    fixer = cfg.get("fixer")
-    return {"kind": "xbox_signin",
-            "text": f"The Microsoft sign-in for Xbox expired, so the Xbox email for "
-                    f"{week.date_range(week.window_dates(saturday))} hasn’t gone out.",
-            "title": "How to fix the Xbox sign-in",
-            "intro": f"{fixer or 'A parent'} needs to sign in to Microsoft again.",
+    for path in sorted(weeks_dir.glob("[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].json"), reverse=True):
+        try:
+            saved = jsonfile.load(path)
+            if not saved.get("partial"):
+                return dict(xbox_card(cfg, saved), sent_on=path.stem)
+        except (ValueError, KeyError, TypeError, AttributeError, OSError) as err:
+            log.warning(f"couldn't read {path}: {type(err).__name__}: {err}")
+            return None
+    return None
+
+
+def signin_problem(cfg, text):
+    """The banner for an expired Microsoft sign-in; `text` says what it stopped."""
+    return {"kind": "xbox_signin", "text": text, "title": "How to fix the Xbox sign-in",
+            "intro": f"{cfg.get('fixer') or 'A parent'} needs to sign in to Microsoft again.",
             "steps": [f"On a computer with a screen, run `{kx.LOGIN_COMMAND}` and sign in as the family organizer.",
                       f"If homeroom runs on a server, run `{kx.EXPORT_COMMAND}` on that computer, then redeploy the "
                       "xbox job with `--update-secrets` (for example `lookout deploy <host> --job xbox "
                       "--update-secrets`)."]}
 
 
+def day_clock(when, now):
+    """4:00 PM for a moment today, Sunday 4:00 PM for one on another day."""
+    clock = kd.clock12(when)
+    return clock if when.date() == now.date() else f"{week.WEEKDAYS[when.weekday()]} {clock}"
+
+
+def slot_moment(day, slot, tz):
+    return datetime.datetime.combine(day, datetime.time.fromisoformat(slot), tzinfo=tz)
+
+
+def so_far_status(slots, fetched, now, expired, first):
+    """(state, line) for how current the week so far is: "fresh" says when it was updated and when the next update
+    is; "missed" names the first slot since the last fetch that passed more than SLOT_GRACE ago without one (looking
+    back to the week's first day, `first`, so a miss on an earlier day shows); "signin" that the Microsoft sign-in
+    expired. The time is the last good fetch, `fetched`, or None when the file doesn't say."""
+    updated = f"Updated {day_clock(fetched, now)}" if fetched else None
+    if expired:
+        return "signin", " ".join(filter(None, [updated and updated + ".",
+                                                "The Microsoft sign-in expired, so this isn’t updating."]))
+    if fetched:
+        for n in range((now.date() - max(first, fetched.date())).days + 1):
+            for slot in slots:
+                due = slot_moment(max(first, fetched.date()) + datetime.timedelta(days=n), slot, now.tzinfo)
+                if due > fetched and now > due + SLOT_GRACE:
+                    return "missed", f"{updated}. The {day_clock(due, now)} update didn’t run."
+    clock = now.strftime("%H:%M")
+    ahead = [s for s in slots if s > clock]
+    if not updated:
+        return "fresh", None
+    return "fresh", updated + (f". Next update {kd.clock12(datetime.time.fromisoformat(ahead[0]))}." if ahead else ".")
+
+
+def xbox_so_far(cfg, now, weeks_dir, xbox_state_path=None):
+    """The week under way as far as the last refresh saw it: {"week_of", "kids", "updated_at", "state", "status",
+    "fix"}, or None. Only the file for the week that began on the latest send day counts, so a refresh that stopped
+    working never shows an old week as this one, and nothing shows when the xbox block has no `refresh_at` or the
+    week's first refresh hasn't run. `status` is so_far_status's line; "fix" is the sign-in steps when that expired."""
+    xbox = cfg.get("xbox")
+    slots = refresh_times(cfg) if xbox else []
+    if not slots:
+        return None
+    first, send_day = week.in_progress(xbox, now.date())
+    path = weeks_dir / f"{send_day.isoformat()}.json"
+    try:
+        saved = jsonfile.load(path)
+        if not saved or not saved.get("partial") or datetime.date.fromisoformat(saved["window"][0]) != first:
+            return None
+        card = xbox_card(cfg, saved, today=now.date())
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError) as err:
+        log.warning(f"couldn't read {path}: {type(err).__name__}: {err}")
+        return None
+    try:
+        fetched = datetime.datetime.fromisoformat(saved["fetched_at"]).astimezone(now.tzinfo)
+    except (KeyError, TypeError, ValueError):
+        fetched = None
+    expired = bool((read_xbox_state(xbox_state_path).get("refresh") or {}).get("signin_expired"))
+    card["state"], card["status"] = so_far_status(slots, fetched, now, expired, first)
+    card["fix"] = (signin_problem(cfg, "The Microsoft sign-in for Xbox expired, so this week’s Xbox time isn’t updating.")
+                   if expired else None)
+    return card
+
+
+def xbox_note(cfg, so_far, now, state):
+    """{"text", "late"}: the line under the Xbox section saying when this week's play will show, None once it does.
+    It is late when the week's first update was due more than SLOT_GRACE ago and the week still has no file: the
+    line then says so, or that the updates wait for the weekly email when that is why."""
+    if so_far or not cfg.get("xbox"):
+        return None
+    slots = refresh_times(cfg)
+    if not slots:
+        return {"text": f"This week’s play shows here after {cfg['xbox']['send_day']}’s Xbox email.", "late": False}
+    first, _ = week.in_progress(cfg["xbox"], now.date())
+    due = slot_moment(first, slots[0], now.tzinfo)
+    if now <= due + SLOT_GRACE:
+        return {"text": f"This week’s play shows here after the {kd.clock12(due)} update.", "late": False}
+    if week.pending_week(cfg["xbox"], state, now) is not None:
+        return {"text": "This week’s play isn’t here yet: updates wait until the weekly email goes out.", "late": True}
+    return {"text": f"The {day_clock(due, now)} update didn’t run, so this week’s play isn’t here yet.", "late": True}
+
+
+def xbox_problem(cfg, now, xbox_state_path, refresh_note=True):
+    """A banner when a run found the Microsoft sign-in expired, else None: the Saturday run's, while the week can still
+    be sent, else the refresh's, while the refresh is on and hasn't worked since (unless `refresh_note` is False,
+    because the week so far says it itself)."""
+    if not cfg.get("xbox"):
+        return None
+    state = read_xbox_state(xbox_state_path)
+    weeks = state.get("weeks") or {}
+    if weeks:
+        day = max(weeks)
+        rec = weeks[day]
+        saturday = datetime.date.fromisoformat(day)
+        due = datetime.datetime.combine(saturday, week.send_time(cfg["xbox"]), tzinfo=now.tzinfo)
+        if not rec.get("sent_at") and rec.get("signin_expired") and now - due <= week.CATCH_UP:
+            return signin_problem(cfg, f"The Microsoft sign-in for Xbox expired, so the Xbox email for "
+                                       f"{week.date_range(week.window_dates(saturday))} hasn’t gone out.")
+    if refresh_note and refresh_times(cfg) and (state.get("refresh") or {}).get("signin_expired"):
+        return signin_problem(cfg, "The Microsoft sign-in for Xbox expired, so this week’s Xbox time isn’t updating.")
+    return None
+
+
 def recent(cfg, now, files):
     """The /api/recent payload."""
-    problem = xbox_problem(cfg, now, files.xbox_state)
+    so_far = xbox_so_far(cfg, now, files.weeks, files.xbox_state)
+    last = xbox_week(cfg, files.weeks)
+    if last:
+        directly = last["sent_on"] == week.latest_saturday(cfg["xbox"], now.date()).isoformat()
+        last["summary"] = f"Last week, {last['week_of']}" if directly else last["week_of"]
+    if last and so_far:
+        one_scale(last, so_far)
+    problem = xbox_problem(cfg, now, files.xbox_state, refresh_note=not (so_far and so_far["fix"]))
     return {"date": now.date().isoformat(),
             "date_text": f"{week.WEEKDAYS[now.weekday()]}, {week.MONTHS[now.month - 1]} {now.day}",
             "required": cfg["required_lessons"],
             "kids": [{"key": k["key"], "name": k["name"]} for k in cfg["kids"]],
             "recent": recent_days(cfg, now, files.history),
-            "xbox": xbox_week(cfg, files.weeks),
+            "xbox": last,
+            "xbox_so_far": so_far,
+            "xbox_note": xbox_note(cfg, so_far, now, read_xbox_state(files.xbox_state)),
             "problems": [problem] if problem else []}
 
 

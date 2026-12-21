@@ -84,11 +84,12 @@ details[open] > summary .chev { transform: rotate(225deg); margin-top: 3px; }
 .body ul { margin: 0; padding-left: 20px; font-size: 14px; }
 .body .detail { color: var(--red); }
 
+details.disc > summary { list-style: none; cursor: pointer; font: 600 15px var(--display); min-height: 44px; display: flex; align-items: center; gap: 10px; }
+details.disc > summary::-webkit-details-marker { display: none; }
+details.disc > summary::before { content: ""; flex: none; width: 7px; height: 7px; border: solid var(--ink-2); border-width: 0 2px 2px 0; transform: rotate(-45deg); margin: 0 2px 0 3px; }
+details.disc[open] > summary::before { transform: rotate(45deg); }
 details.fix { margin: 0 0 10px; font-size: 15px; }
-details.fix > summary { list-style: none; cursor: pointer; font: 600 15px var(--display); min-height: 44px; display: flex; align-items: center; gap: 10px; color: var(--red); }
-details.fix > summary::-webkit-details-marker { display: none; }
-details.fix > summary::before { content: ""; flex: none; width: 7px; height: 7px; border: solid var(--ink-2); border-width: 0 2px 2px 0; transform: rotate(-45deg); margin: 0 2px 0 3px; }
-details.fix[open] > summary::before { transform: rotate(45deg); }
+details.fix > summary { color: var(--red); }
 details.fix .body { padding-left: 18px; }
 details.fix ol { margin: 4px 0 0; padding-left: 20px; }
 details.fix li { margin: 3px 0; overflow-wrap: anywhere; }
@@ -124,6 +125,7 @@ table.xbox th, table.xbox td { text-align: left; vertical-align: middle; padding
 table.xbox thead th { font: 600 13px system-ui, sans-serif; color: var(--ink-2); padding-bottom: 4px; }
 table.xbox tbody th { font: 600 19px/1.2 var(--display); width: 22%; overflow-wrap: anywhere; }
 table.xbox td.tot { width: 26%; font-weight: 600; white-space: nowrap; }
+table.xbox td.tot.none { font-weight: 400; }
 table.xbox td.tot small { display: block; font-weight: 400; font-size: 13px; color: var(--ink-2); }
 table.xbox tr.games td { padding: 0 0 10px; font-size: 14px; color: var(--ink-2); overflow-wrap: anywhere; border-bottom: 1px solid var(--rule); }
 table.xbox tr.main th, table.xbox tr.main td { padding-bottom: 2px; }
@@ -131,6 +133,11 @@ table.xbox tr.main.empty th, table.xbox tr.main.empty td { padding-bottom: 9px; 
 .track { height: 10px; border-radius: 5px; background: var(--track); overflow: hidden; }
 .track i { display: block; height: 100%; background: var(--bar); border-radius: 5px; }
 .xbox-note { margin: 10px 0 0; }
+.xbox-range { margin: 0; }
+.xbox-status { margin: 2px 0 0; font-size: 14px; color: var(--ink-2); }
+.xbox-status.stale { color: var(--red); font-weight: 600; }
+details.last { margin-top: 18px; }
+@media (max-width: 560px) { table.xbox thead { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); } }
 [hidden] { display: none !important; }
 </style>
 </head>
@@ -163,8 +170,9 @@ table.xbox tr.main.empty th, table.xbox tr.main.empty td { padding-bottom: 9px; 
 
   <section id="xbox-section" class="xbox" aria-labelledby="xbox-h" hidden>
     <h2 id="xbox-h">Xbox</h2>
+    <div id="xbox-alert" class="vh" role="status"></div>
     <div id="xbox"></div>
-    <p class="sub" style="margin-top:10px">This week’s play shows here after Saturday’s Xbox email.</p>
+    <p id="xbox-after" class="sub" style="margin-top:10px"></p>
   </section>
 </main>
 <script>
@@ -326,7 +334,7 @@ function placeholderRow(k, required) {
 }
 
 function fixBlock(fix) {
-  const box = el("details", null, "fix");
+  const box = el("details", null, "fix disc");
   box.dataset.open = "fix:" + fix.kind + ":" + (fix.key || "");
   box.open = opened.has(box.dataset.open);
   box.append(el("summary", fix.title));
@@ -450,55 +458,87 @@ function renderRecent() {
   }));
 }
 
+const BARS = "Compared with the most-played kid", BARS_BOTH = "Compared with the most played in either week";
+
+function xboxTable(x, opts) {
+  const table = el("table", null, "xbox");
+  table.append(el("caption", opts.caption, "vh"));
+  if (opts.describedBy) table.setAttribute("aria-describedby", opts.describedBy);
+  const head = el("tr");
+  for (const label of ["Kid", opts.week, opts.bars || BARS]) { const th = el("th", label); th.scope = "col"; head.append(th); }
+  const thead = el("thead");
+  thead.append(head);
+  table.append(thead);
+  for (const k of x.kids) {
+    const body = el("tbody");
+    const none = !k.games.length;
+    const row = el("tr", null, "main" + (none ? " empty" : ""));
+    const name = el("th", k.name);
+    name.scope = "row";
+    const total = el("td", k.total_text, "tot" + (k.none ? " none" : ""));
+    const small = k.today_text || k.average_text;
+    if (small) total.append(el("small", small));
+    const bar = el("td");
+    if (!none || opts.emptyTrack) {
+      const track = el("div", null, "track");
+      if (!none) {
+        const fill = el("i");
+        fill.style.width = (k.total_percent || 0) + "%";
+        track.append(fill);
+      }
+      track.setAttribute("aria-hidden", "true");
+      bar.append(track);
+    }
+    row.append(name, total, bar);
+    body.append(row);
+    if (!none) {
+      const games = el("tr", null, "games");
+      const cell = el("td", k.games.map(g => g.name + ": " + g.text).join(", "));
+      cell.colSpan = 3;
+      games.append(cell);
+      body.append(games);
+    }
+    table.append(body);
+  }
+  return table;
+}
+
 function renderXbox() {
-  const x = recent && recent.xbox, problems = (recent && recent.problems) || [];
-  $("xbox-section").hidden = !x && !problems.length;
-  if (!x && !problems.length) return;
-  $("xbox-h").textContent = x ? "Xbox, " + x.week_of : "Xbox";
-  put("xbox", [x, problems], () => {
+  const x = recent && recent.xbox, now = recent && recent.xbox_so_far, problems = (recent && recent.problems) || [];
+  const note = recent && recent.xbox_note;
+  $("xbox-section").hidden = !x && !now && !problems.length;
+  if (!x && !now && !problems.length) return;
+  $("xbox-h").textContent = now ? "Xbox this week so far" : x ? "Xbox, " + x.week_of : "Xbox";
+  $("xbox-after").textContent = now || !note ? "" : note.text;
+  $("xbox-after").className = note && note.late ? "note-red" : "sub";
+  $("xbox-after").hidden = !!now || !note;
+  // Said aloud only when the week so far has gone stale, and only when that line changes, not on every poll.
+  const stale = now && now.state !== "fresh" ? now.status : "";
+  put("xbox-alert", stale, () => stale ? document.createTextNode(stale) : null);
+  put("xbox", [x, now, problems], () => {
     const out = [];
     for (const p of problems) {
-      const note = el("div", null, "xbox-note");
-      note.append(el("p", p.text, "note-red"), fixBlock(p));
-      out.push(note);
+      const box = el("div", null, "xbox-note");
+      box.append(el("p", p.text, "note-red"), fixBlock(p));
+      out.push(box);
     }
-    if (x) {
-      const table = el("table", null, "xbox");
-      table.append(el("caption", "Xbox time by kid, " + x.week_of, "vh"));
-      const head = el("tr");
-      for (const label of ["Kid", "Week", "Compared with the most-played kid"]) { const th = el("th", label); th.scope = "col"; head.append(th); }
-      const thead = el("thead");
-      thead.append(head);
-      table.append(thead);
-      for (const k of x.kids) {
-        const body = el("tbody");
-        const none = !k.games.length;
-        const row = el("tr", null, "main" + (none ? " empty" : ""));
-        const name = el("th", k.name);
-        name.scope = "row";
-        const total = el("td", k.total_text, "tot");
-        if (k.average_text) total.append(el("small", k.average_text));
-        const bar = el("td");
-        if (!none) {
-          const track = el("div", null, "track");
-          const fill = el("i");
-          fill.style.width = (k.total_percent || 0) + "%";
-          track.append(fill);
-          track.setAttribute("aria-hidden", "true");
-          bar.append(track);
-        }
-        row.append(name, total, bar);
-        body.append(row);
-        if (!none) {
-          const games = el("tr", null, "games");
-          const cell = el("td", k.games.map(g => g.name + " " + g.text).join(" · "));
-          cell.colSpan = 3;
-          games.append(cell);
-          body.append(games);
-        }
-        table.append(body);
+    if (now) {
+      const status = el("p", now.status, "xbox-status" + (now.state === "fresh" ? "" : " stale"));
+      status.id = "xbox-status-line";
+      const lines = [el("p", now.week_of, "sub xbox-range"), status];
+      if (now.fix) lines.push(fixBlock(now.fix));
+      out.push(...lines);
+      out.push(xboxTable(now, {week: "So far", emptyTrack: true, bars: x ? BARS_BOTH : null, describedBy: "xbox-status-line",
+                               caption: "Xbox time so far by kid, " + now.week_of + (now.status ? ". " + now.status : "")}));
+      if (x) {
+        const box = el("details", null, "last disc");
+        box.dataset.open = "xbox-last";
+        box.open = opened.has("xbox-last");
+        box.append(el("summary", x.summary || x.week_of), xboxTable(x, {week: "Week", bars: BARS_BOTH, caption: "Xbox time by kid, " + x.week_of}));
+        out.push(box);
       }
-      out.push(table);
+    } else if (x) {
+      out.push(xboxTable(x, {week: "Week", caption: "Xbox time by kid, " + x.week_of}));
     }
     return out;
   });

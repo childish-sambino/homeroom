@@ -19,6 +19,7 @@
   "xbox": {
     "to": ["parent1@example.com", "parent2@example.com"],
     "send_day": "Saturday",
-    "send_at": "08:00"
+    "send_at": "08:00",
+    "refresh_at": ["12:30", "16:00", "18:30"]
   }
 }

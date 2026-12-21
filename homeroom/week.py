@@ -36,19 +36,41 @@ def scheduled_week(block, now):
     return day, when
 
 
-def due_week(block, state, now):
-    """The send day whose email is due now, or None: the latest send time has passed, was within CATCH_UP, hasn't
-    gone out, and it wasn't tried in the last ATTEMPT_EVERY."""
+def pending_week(block, state, now):
+    """The send day whose email hasn't gone out and is still within CATCH_UP of its send time, or None."""
     day, when = scheduled_week(block, now)
     if now - when > CATCH_UP:
         return None
     week = (state.get("weeks") or {}).get(day.isoformat()) or {}
-    if week.get("sent_at"):
+    return None if week.get("sent_at") else day
+
+
+def due_week(block, state, now):
+    """The send day whose email is due now, or None: the latest send time has passed, was within CATCH_UP, hasn't
+    gone out, and it wasn't tried in the last ATTEMPT_EVERY."""
+    day = pending_week(block, state, now)
+    if day is None:
         return None
-    last = week.get("attempt_at")
+    last = ((state.get("weeks") or {}).get(day.isoformat()) or {}).get("attempt_at")
     if last and now - datetime.datetime.fromisoformat(last) < ATTEMPT_EVERY:
         return None
     return day
+
+
+def refresh_slots(block):
+    """The block's `refresh_at` times as sorted, zero-padded "HH:MM" strings; empty when it is missing or null. Raises
+    ValueError or TypeError when it isn't a list of "HH:MM" strings."""
+    times = block.get("refresh_at") or []
+    if not isinstance(times, list):
+        raise ValueError("refresh_at must be a list")
+    return sorted({f"{datetime.datetime.strptime(text, '%H:%M').time():%H:%M}" for text in times})
+
+
+def in_progress(block, today):
+    """(first day, send day) of the week under way on `today`: it began on the latest send_day, today when that is
+    today, and its email goes out on the next one. A week's saved minutes are named by its send day."""
+    first = latest_saturday(block, today)
+    return first, first + datetime.timedelta(days=7)
 
 
 def record(state, day, **fields):
@@ -71,6 +93,8 @@ def day_label(day):
 
 def date_range(window):
     first, last = window[0], window[-1]
+    if first == last:
+        return f"{MONTHS[first.month - 1]} {first.day}"
     start = f"{MONTHS[first.month - 1]} {first.day}"
     end = str(last.day) if first.month == last.month else f"{MONTHS[last.month - 1]} {last.day}"
     return f"{start}–{end}"

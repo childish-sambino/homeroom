@@ -11,7 +11,7 @@ still included under the Microsoft first name.
 Microsoft has no public API for this, so the job drives the installed Google Chrome with Playwright, on a saved
 sign-in in its own profile (data/xbox/chrome-profile; HOMEROOM_XBOX_PROFILE names another for manual runs), and
 reads the same JSON account.microsoft.com/family loads for each child's app report. Playwright is imported only
-where a browser launches, so the rest of the module loads without it. Once a week the saved sign-in is used headlessly; when it has
+where a browser launches, so the rest of the module loads without it. The saved sign-in is used headlessly, at each send and each refresh; when it has
 expired the run fails with the login command, which pushes once a day.
 
 A browser profile only opens on the machine that made it, so a server with no display gets its sign-in from one that
@@ -19,11 +19,21 @@ has it: `xbox export-session` saves the profile's Microsoft cookies as the xbox-
 copies the secret, and the server's next run loads them into its own profile, once per export.
 
 lookout only runs interval agents, so the agent runs every 15 minutes and this module decides what to do:
-  - Before this week's send time, or after the week was sent: exit without launching a browser.
+  - Before this week's send time, or after the week was sent: exit without launching a browser (unless a refresh
+    slot is due, below).
   - At or after send time, within a few days of it (a Mac asleep Saturday morning sends on wake): fetch, build, send,
     record the week in data/xbox-state.json, and keep the week's minutes in data/xbox/<saturday>.json.
     A failing week retries at most once an hour; a run that finds the sign-in expired records `signin_expired` on
     the week, which the family dashboard shows, and a later fetch that works clears it.
+  - Between sends, when the xbox block has `refresh_at` (local "HH:MM" times, like ["12:30", "16:00", "18:30"]; none by
+    default): once a slot's time has passed today, fetch the week under way (the latest send_day through today) and
+    save it for the dashboard to data/xbox/<the week's send day>.json, marked `partial` with a `fetched_at` time. One
+    fetch covers every slot due, so a machine asleep through 12:30 that wakes at 4:15 fetches once, and today's
+    finished slots are kept in data/xbox-state.json under `refresh`. A failing slot retries at most once an hour and
+    is dropped when the next slot comes due; an expired sign-in is recorded as `signin_expired` on `refresh` and
+    cleared by a fetch that works, here or in a send. A week whose email hasn't gone out waits for it first, and the
+    Saturday send replaces the week's partial file with the final one. A refresh never overwrites a file that isn't
+    partial.
 The report covers the current and previous Sunday-to-Saturday weeks, so a late send is missing the Saturday at the
 start of its window; the email shows that day as "No data".
 
@@ -36,7 +46,7 @@ Usage:
                                                     # tmp/email-preview/xbox-weekly.html; send and save nothing,
                                                     # whatever the day
     .venv/bin/python -I -m homeroom xbox --now      # send the latest Saturday's week now, whatever the time or
-                                                    # whether it already went
+                                                    # whether it already went; it never refreshes the week so far
     .venv/bin/lookout install xbox                  # run every 15 minutes via launchd
 """
 
@@ -64,8 +74,9 @@ from homeroom.mail import FONT, PATH_GREEN, SLATE, TRACK, MailAttempted, page_ht
 from homeroom.paths import CONFIG, PREVIEW, PROFILE, WEEKS, XBOX_JOB, XBOX_LOG, XBOX_STATE as STATE
 from homeroom.retry import KidError, Transient, with_retries
 # KEEP_WEEKS and PATH_GREEN are imported for tests/test_xbox.py, which reads them from this module.
-from homeroom.week import (KEEP_WEEKS, TABLE, WEEKDAYS, bar_html, bar_percent, date_range, day_label, due_week,
-                           latest_saturday, minutes_text, record, window_dates)
+from homeroom.week import (ATTEMPT_EVERY, KEEP_WEEKS, TABLE, WEEKDAYS, bar_html, bar_percent, date_range, day_label,
+                           due_week, in_progress, latest_saturday, minutes_text, pending_week, record, refresh_slots,
+                           window_dates)
 
 log = joblog.get(__name__)
 
@@ -137,7 +148,7 @@ def game_names(data):
     return names
 
 
-def week_usage(data, window, tz):
+def week_usage(data, window, tz, until=None):
     """{date: {game: minutes}} for the local days of `window` that the two weeks of an app report cover. A day with
     no play is {}; a day the report doesn't fully cover is left out, so the caller can tell it from a quiet one.
 
@@ -145,7 +156,11 @@ def week_usage(data, window, tz):
     `date` is that offset's date, so a Chicago evening lands in the next day's bucket. Each hourly entry is moved to
     UTC with that offset, then to `tz`, and summed under its local date; `tz` is a zone, not a fixed offset, so a
     day that has a clock change works out. Time is summed per game name in seconds and rounded once, and a game
-    under half a minute is dropped."""
+    under half a minute is dropped.
+
+    A day counts when the report covers all of it. With `until` (a moment, for a week still under way) a day counts
+    when the report covers it up to `until`, since nothing after that has happened: on a local Saturday the report's
+    current week ends at midnight UTC, hours before the local day does."""
     names = game_names(data)
     wanted = set(window)
     seconds, spans = {}, []
@@ -171,6 +186,8 @@ def week_usage(data, window, tz):
     for day in window:
         start = datetime.datetime.combine(day, datetime.time(), tzinfo=tz).astimezone(UTC)
         end = datetime.datetime.combine(day + datetime.timedelta(days=1), datetime.time(), tzinfo=tz).astimezone(UTC)
+        if until is not None:
+            end = min(end, until.astimezone(UTC))
         if any(low <= start and end <= high for low, high in covered):
             minutes = {name: round(secs / 60) for name, secs in seconds.get(day.isoformat(), {}).items()}
             usage[day.isoformat()] = {name: m for name, m in minutes.items() if m > 0}
@@ -196,16 +213,16 @@ def xbox_name(kid):
     return kid.get("xbox_name") or kid["name"]
 
 
-def collect(cfg, children, window):
+def collect(cfg, children, window, until=None):
     """[{"name", "usage"}] for each child on the roster: the config name when a kid's `xbox_name` (or `name`) matches
-    the child's first name, else the roster first name."""
+    the child's first name, else the roster first name. `until` is week_usage's."""
     by_name = {xbox_name(k).casefold(): k["name"] for k in cfg["kids"]}
     tz = ZoneInfo(cfg["timezone"])
     kids = []
     for child in children:
         first = " ".join(str(child["first_name"]).split())
         kids.append({"name": by_name.get(first.casefold(), first),
-                     "usage": week_usage(child["report"], window, tz)})
+                     "usage": week_usage(child["report"], window, tz, until)})
     return kids
 
 
@@ -649,6 +666,71 @@ def raw_week(kids, window):
     return {"window": [d.isoformat() for d in window], "kids": {k["name"]: k["usage"] for k in kids}}
 
 
+def refresh_due(xbox, state, now):
+    """(the slot to fetch for, every slot due) for a refresh due now, else None. A slot is due once its time today has
+    passed and it isn't in today's `done` list. Only the latest due slot is fetched for, and a fetch that works marks
+    them all done, so a machine that slept through 12:30 and woke at 4:15 makes one fetch, not two. A slot that
+    failed is tried again after ATTEMPT_EVERY, and a slot that comes due after it is tried at once."""
+    clock = now.strftime("%H:%M")
+    rec = state.get("refresh") or {}
+    today = rec if rec.get("date") == now.date().isoformat() else {}
+    due = [slot for slot in refresh_slots(xbox) if slot <= clock and slot not in (today.get("done") or [])]
+    if not due:
+        return None
+    last = today.get("attempt_at")
+    if last and today.get("attempt_slot") == due[-1] and now - datetime.datetime.fromisoformat(last) < ATTEMPT_EVERY:
+        return None
+    return due[-1], due
+
+
+def refresh_week(cfg, state_path, state, now, svc, *, weeks_dir=WEEKS):
+    """Save the week under way so far, when a refresh slot is due, for the dashboard. The weekly send comes first: a
+    week whose email is still to go leaves the refresh for a later run. The minutes go to <the week's send day>.json
+    with `partial` and `fetched_at`, which the Saturday send replaces with the final week; a file that isn't partial
+    is never overwritten."""
+    xbox = cfg["xbox"]
+    if pending_week(xbox, state, now) is not None:
+        return
+    due = refresh_due(xbox, state, now)
+    if due is None:
+        return
+    slot, slots = due
+    today = now.date().isoformat()
+    old = state.get("refresh") or {}
+    rec = {"date": today, "done": list(old.get("done") or []) if old.get("date") == today else []}
+    if old.get("signin_expired"):
+        rec["signin_expired"] = old["signin_expired"]
+    rec.update(attempt_at=now.isoformat(), attempt_slot=slot)
+    state["refresh"] = rec
+    jsonfile.save(state_path, state, indent=None)
+    try:
+        children = svc.fetch()
+    except SignInExpired:
+        rec["signin_expired"] = now.isoformat()
+        jsonfile.save(state_path, state, indent=None)
+        raise
+    first, send_day = in_progress(xbox, now.date())
+    window = [first + datetime.timedelta(days=n) for n in range((now.date() - first).days + 1)]
+    kids = collect(cfg, children, window, until=now)
+    if not kids:
+        raise XboxError("the family roster has no children")
+    target = weeks_dir / f"{send_day.isoformat()}.json"
+    try:
+        saved = jsonfile.load(target, {})
+    except ValueError:
+        saved = {}  # a broken file holds nothing worth keeping
+    sent = (state.get("weeks") or {}).get(send_day.isoformat(), {}).get("sent_at")
+    if (saved and not saved.get("partial")) or sent:
+        log.warning(f"{target.name} is a sent week, so the refresh leaves it alone")
+    else:
+        jsonfile.save(target, dict(raw_week(kids, window), partial=True, fetched_at=now.isoformat()))
+    rec["done"] = sorted(set(rec["done"]) | set(slots))
+    for key in ("attempt_at", "attempt_slot", "signin_expired"):
+        rec.pop(key, None)
+    jsonfile.save(state_path, state, indent=None)
+    log.info(f"refreshed the week so far ({slot}): {target.name}")
+
+
 def tick(cfg, state_path, now, svc, *, force=False, dry_run=False, weeks_dir=WEEKS, preview=PREVIEW):
     """One run. Returns the email's plain text when one was built, else None."""
     xbox = cfg["xbox"]
@@ -658,6 +740,7 @@ def tick(cfg, state_path, now, svc, *, force=False, dry_run=False, weeks_dir=WEE
     else:
         day = due_week(xbox, state, now)
         if day is None:
+            refresh_week(cfg, state_path, state, now, svc, weeks_dir=weeks_dir)
             return None
         record(state, day, attempt_at=now.isoformat())
         jsonfile.save(state_path, state, indent=None)
@@ -669,8 +752,11 @@ def tick(cfg, state_path, now, svc, *, force=False, dry_run=False, weeks_dir=WEE
             record(state, day, signin_expired=now.isoformat())
             jsonfile.save(state_path, state, indent=None)
         raise
-    if not (force or dry_run) and (state.get("weeks") or {}).get(day.isoformat(), {}).pop("signin_expired", None):
-        jsonfile.save(state_path, state, indent=None)  # the sign-in works again, so the dashboard's banner clears
+    if not (force or dry_run):
+        cleared = (state.get("weeks") or {}).get(day.isoformat(), {}).pop("signin_expired", None)
+        cleared = (state.get("refresh") or {}).pop("signin_expired", None) or cleared
+        if cleared:
+            jsonfile.save(state_path, state, indent=None)  # the sign-in works again, so the dashboard's banner clears
     kids = collect(cfg, children, window)
     if not kids:
         raise XboxError("the family roster has no children")
@@ -707,6 +793,10 @@ def load_config():
             sys.exit(f"{CONFIG}: the 'xbox' block has no {key!r}")
     if xbox["send_day"] not in WEEKDAYS:
         sys.exit(f"{CONFIG}: xbox send_day must be a weekday name like 'Saturday'")
+    try:
+        refresh_slots(xbox)
+    except (ValueError, TypeError):
+        sys.exit(f"{CONFIG}: xbox refresh_at must be a list of 'HH:MM' times like ['12:30', '16:00', '18:30']")
     return cfg
 
 

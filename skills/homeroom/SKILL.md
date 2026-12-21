@@ -28,11 +28,11 @@ Use `--dry-run` first. `--now` sends a real email to the parents, so ask before 
 
 | File in data/ | What |
 | --- | --- |
-| `config.json` | timezone, send time, lesson goal, sender, recipients, `fixer`, the kids (`name`, `key`, `language_course`, optional `xbox_name`), `measure_hours` (when runs read the kids' courses to split minutes), `follow_up_until` (when the finished-late push stops), and the `weekly` (`send_day`, `send_at`) and `xbox` (`to`, `send_day`, `send_at`) blocks. `config.example.json` in the checkout shows the shape. |
+| `config.json` | timezone, send time, lesson goal, sender, recipients, `fixer`, the kids (`name`, `key`, `language_course`, optional `xbox_name`), `measure_hours` (when runs read the kids' courses to split minutes), `follow_up_until` (when the finished-late push stops), and the `weekly` (`send_day`, `send_at`) and `xbox` (`to`, `send_day`, `send_at`, optional `refresh_at`) blocks. `config.example.json` in the checkout shows the shape. |
 | `state.json` | Today's baseline per kid (with each level's finished sessions and state), `baseline.measure` (the day's running minutes split per kid), `follow_up` (the kids the email showed short, and whether each was pushed), `weekly` (`since` and which weeks went out), and whether today's email went (`sent`, or `mail_failed`). |
 | `history.jsonl` | One row per kid per finished day: `date`, `kid`, `new_lessons`, `xp_by_course`, `xp_by_subject`, `partial` (the baseline came after 00:30, so the count is a lower bound), and from the day the split went in `levels` (the levels that moved: name, type, sessions, legendary), `minutes`, `minutes_by_course` (minutes by course id; `other` is time no XP explains) with `course_info` (each course's subject and title), `words_total` (null when unknown), and `chess` (`elo`, `wins`, `losses`, `draws`). A row from before those fields lacks them, and the weekly email shows "No data" for it. |
 | `dashboard-cache.json` | The dashboard's last Duolingo answer (2 minutes) and each kid's last full read. Safe to delete. |
-| `xbox-state.json`, `xbox/<saturday>.json` | Which Xbox weeks went out, and when a run found the Microsoft sign-in expired, and each sent week's minutes per kid, day, and game. |
+| `xbox-state.json`, `xbox/<saturday>.json` | Which Xbox weeks went out, which refresh slots are done today (`refresh`), when a run found the Microsoft sign-in expired, and each week's minutes per kid, day, and game. A week still under way (written by a refresh) has `partial: true` and `fetched_at`, and is named by the Saturday that emails it. |
 | `xbox/chrome-profile/` | The saved Microsoft sign-in. |
 | `duolingo.log`, `xbox.log`, `dashboard.log` | Job logs. `duolingo.log` and `xbox.log` move to `<log>.1` past about 1 MB; `dashboard.log` isn't rotated. |
 
@@ -40,7 +40,7 @@ To answer "did the kids do their Duolingo today", run `homeroom duolingo --dry-r
 
 ## Changing the config
 
-Edit `data/config.json`. The jobs reread it every run, so there is nothing to restart. A new kid needs a Keychain token (below). `send_at` is local time in `timezone`, 24-hour, like `13:55`.
+Edit `data/config.json`. The jobs reread it every run, so there is nothing to restart. A new kid needs a Keychain token (below). `send_at` is local time in `timezone`, 24-hour, like `13:55`. The `xbox` block's `refresh_at` is a list of such times (the example uses `["12:30", "16:00", "18:30"]`, after the kids' morning and afternoon play) at which the xbox job saves this week's Xbox play so far for the dashboard; leave it out for no refreshes. A time that has passed makes the next 15-minute run fetch once (two missed slots are still one fetch), a failing one retries at most hourly, and `--now` and `--dry-run` never refresh.
 
 ## Refreshing a Duolingo token
 
@@ -85,6 +85,7 @@ Read the tail of `data/duolingo.log` or `data/xbox.log` first.
 - **Xbox email shows "No data" for the first day:** it was sent after Saturday, and Microsoft's report reaches back only two weeks.
 - **Xbox run fails on launch:** the job uses Google Chrome when it's installed and Playwright's bundled Chromium otherwise; without Chrome, run `.venv/bin/playwright install --with-deps chromium`. A sign-in saved by one browser may not carry over to the other, so sign in again after installing or removing Chrome.
 - **The dashboard says the day's count hasn't started:** the duolingo job isn't running on this machine.
-- **An Xbox sign-in note on the dashboard:** refresh the Microsoft sign-in as above; the note clears when a fetch works again, when the week sends, or 3 days after its send time.
+- **An Xbox sign-in note on the dashboard:** refresh the Microsoft sign-in as above; the note clears when a fetch works again, when the week sends, or 3 days after its send time. The note about the week so far (not updating) clears when a refresh or a send works.
+- **The dashboard's Xbox "this week so far" is missing or stale:** it needs `refresh_at` in the `xbox` block, and it shows only the file for the week that began on the latest send day (`xbox/<next Saturday>.json`, with `partial: true`). Before the first slot on a Saturday the page shows last week instead. The status line under the heading says when it was updated; it turns red when a slot passed more than 20 minutes ago without a fetch, or when the Microsoft sign-in expired; it names the first missed slot since the last fetch, with the weekday if that was an earlier day. With no file yet for the week the note under the section turns red the same way once the week's first update is 20 minutes late. `xbox-state.json`'s `refresh` says which slots are done today and the last failed try; `xbox.log` has the error.
 - **The page says it hasn't answered:** check `data/dashboard.log`, and on a published page, reload to sign in again.
 - **Gmail refused the login:** the day's sends stop (`mail_failed`) and one crash push goes out. Store a fresh app password.

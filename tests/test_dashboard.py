@@ -1,6 +1,6 @@
 """Tests for homeroom.dashboard, the family dashboard: today's cards for a mix of done, to-go, push, and token-error kids,
-the 2-minute cache and the courses-first read, the missing-baseline message, the last three weeks, the Xbox week and
-its sign-in banner, and the server (localhost only, GET only, changes nothing). Synthetic data only, and nothing
+the 2-minute cache and the courses-first read, the missing-baseline message, the last three weeks, the Xbox week, the
+week so far, and the sign-in banners, and the server (localhost only, GET only, changes nothing). Synthetic data only, and nothing
 touches the network or the Keychain.
 
     python -m unittest discover -s tests -p 'test_dashboard.py' -v
@@ -31,6 +31,9 @@ KIDS = [{"name": "Ann", "key": "ann", "language_course": "LANG"},
 CFG = {"timezone": "America/Chicago", "send_at": "13:55", "required_lessons": 4, "follow_up_until": "21:00",
        "fixer": "Pat", "weekly": {"send_day": "Saturday", "send_at": "08:00"},
        "xbox": {"to": ["parent1@example.com"], "send_day": "Saturday", "send_at": "08:00"}, "kids": KIDS}
+
+
+CFG_REFRESH = dict(CFG, xbox=dict(CFG["xbox"], refresh_at=["12:30", "16:00", "18:30"]))
 
 
 def at(hour, minute=0, second=0, day=18):
@@ -128,7 +131,7 @@ class TodayTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "Ben still needs 3 Spanish lessons. Cy’s sign-in expired, so Cy’s lessons "
                                             "can’t be counted.")
         self.assertEqual(result["verdict_state"], "togo")
-        self.assertEqual((result["check_text"], result["check_ok"]), ("Last check 7:00 PM", True))
+        self.assertEqual((result["check_text"], result["check_ok"]), ("Duolingo checked 7:00 PM", True))
         (fix,) = result["fixes"]
         self.assertEqual((fix["kind"], fix["key"], fix["title"]), ("duolingo_token", "cy", "How to fix Cy’s sign-in"))
         self.assertEqual(fix["intro"], "Cy’s Duolingo sign-in expired, so Cy’s lessons can’t be counted. Pat needs to "
@@ -213,9 +216,9 @@ class TodayTest(unittest.TestCase):
         self.today(day_of_lessons(), now=at(18, 58))
         outage = FakeServices({k["key"]: kd.KidError("Duolingo answered HTTP 503") for k in KIDS})
         result = self.today(outage, now=at(19, 0, 30))
-        self.assertEqual(result["check_text"], "Last good check 6:58 PM; Duolingo didn’t answer at 7:00 PM")
+        self.assertEqual(result["check_text"], "Duolingo last checked 6:58 PM; it didn’t answer at 7:00 PM")
         again = self.today(outage, now=at(19, 3))  # the next outage check still points at the same good one
-        self.assertEqual(again["check_text"], "Last good check 6:58 PM; Duolingo didn’t answer at 7:03 PM")
+        self.assertEqual(again["check_text"], "Duolingo last checked 6:58 PM; it didn’t answer at 7:03 PM")
 
     def test_everyone_done_says_so(self):
         result = self.today(FakeServices({k["key"]: snap(104, 1100) for k in KIDS}))
@@ -423,6 +426,182 @@ class XboxTest(unittest.TestCase):
         weeks["2026-12-19"]["sent_at"] = "2026-12-19T11:00:00-06:00"
         self.state.write_text(json.dumps({"weeks": weeks}))
         self.assertIsNone(dashboard.xbox_problem(CFG, at(12, 0, day=19), self.state))
+
+    def so_far(self, first, days, fetched_at, name=None, per_day=None):
+        """Write a refresh's file for the week that began on `first` (a Saturday), with `days` days of play: Ann
+        `per_day` minutes of Blocks each day (30 by default), Ben none."""
+        window = [first + datetime.timedelta(days=n) for n in range(days)]
+        saved = {"window": [d.isoformat() for d in window], "partial": True, "fetched_at": fetched_at.isoformat(),
+                 "kids": {"Ann": {d.isoformat(): {"Blocks": per_day or 30} for d in window},
+                          "Ben": {d.isoformat(): {} for d in window}}}
+        name = name or (first + datetime.timedelta(days=7)).isoformat()
+        (self.weeks / f"{name}.json").write_text(json.dumps(saved))
+
+    def last_week(self):
+        days = [(datetime.date(2026, 12, 12) + datetime.timedelta(days=n)).isoformat() for n in range(7)]
+        (self.weeks / "2026-12-19.json").write_text(json.dumps(saved_week({"Ann": {d: {"Racer": 60} for d in days}})))
+
+    def files(self):
+        return dashboard.Files(None, self.dir / "history.jsonl", self.state, self.weeks, None)
+
+    def status(self, now, fetched, **state):
+        """The week so far's status for a refresh at `fetched`, as the page reads at `now`."""
+        self.so_far(datetime.date(2026, 12, 19), 5, fetched)
+        self.state.write_text(json.dumps(state))
+        return dashboard.xbox_so_far(CFG_REFRESH, now, self.weeks, self.state)
+
+    def test_the_week_so_far_comes_first_and_last_week_stays_available(self):
+        self.last_week()
+        self.so_far(datetime.date(2026, 12, 19), 3, at(16, 0, day=21))
+        result = dashboard.recent(CFG_REFRESH, at(16, 20, day=21), self.files())
+        so_far = result["xbox_so_far"]
+        self.assertEqual((so_far["week_of"], [k["name"] for k in so_far["kids"]]), ("Dec 19–21", ["Ann", "Ben"]))
+        self.assertEqual((so_far["kids"][0]["total_text"], so_far["kids"][0]["today_text"], so_far["kids"][0]["average_text"]),
+                         ("1 h 30 min", "today 30 min", None))
+        self.assertEqual((so_far["state"], so_far["status"]), ("fresh", "Updated 4:00 PM. Next update 6:30 PM."))
+        self.assertEqual((result["xbox"]["week_of"], result["xbox"]["summary"]), ("Dec 12–18", "Last week, Dec 12–18"))
+        self.assertEqual(result["xbox"]["kids"][0]["total_text"], "7 h")
+        self.assertEqual(result["xbox"]["kids"][0]["average_text"], "1 h a day")
+        self.assertIsNone(result["xbox_note"])
+
+    def test_both_weeks_share_one_bar_scale(self):
+        self.last_week()  # Ann 7 h
+        self.so_far(datetime.date(2026, 12, 19), 3, at(16, 0, day=21))  # Ann 1 h 30 min
+        result = dashboard.recent(CFG_REFRESH, at(16, 20, day=21), self.files())
+        self.assertEqual((result["xbox"]["kids"][0]["total_percent"], result["xbox_so_far"]["kids"][0]["total_percent"]),
+                         (100, 21))
+
+    def test_a_week_that_is_not_the_one_just_before_this_one_is_not_called_last_week(self):
+        (self.weeks / "2026-12-12.json").write_text(json.dumps(
+            {"window": [(datetime.date(2026, 12, 5) + datetime.timedelta(days=n)).isoformat() for n in range(7)],
+             "kids": {"Ann": {}}}))
+        self.so_far(datetime.date(2026, 12, 19), 3, at(16, 0, day=21))
+        result = dashboard.recent(CFG_REFRESH, at(16, 20, day=21), self.files())
+        self.assertEqual(result["xbox"]["summary"], "Dec 5–11")
+
+    def test_the_day_so_far_names_the_weekday_when_the_fetch_was_an_earlier_day(self):
+        card = self.status(at(9, 0, day=21), at(18, 30, day=20))
+        self.assertEqual(card["status"], "Updated Sunday 6:30 PM. Next update 12:30 PM.")
+
+    def test_after_the_last_slot_there_is_no_next_update(self):
+        self.assertEqual(self.status(at(19, 0, day=21), at(18, 30, day=21))["status"], "Updated 6:30 PM.")
+
+    def test_a_slot_that_did_not_run_says_so_once_it_is_late(self):
+        card = self.status(at(16, 20, day=21), at(12, 30, day=21))  # 4:00 is 20 minutes old
+        self.assertEqual(card["state"], "fresh")
+        card = self.status(at(16, 21, day=21), at(12, 30, day=21))
+        self.assertEqual((card["state"], card["status"]), ("missed", "Updated 12:30 PM. The 4:00 PM update didn’t run."))
+        self.assertEqual(self.status(at(16, 21, day=21), at(16, 0, day=21))["state"], "fresh")
+        card = self.status(at(13, 10, day=22), at(18, 30, day=21))  # yesterday's last fetch, today's first slot missed
+        self.assertEqual(card["status"], "Updated Monday 6:30 PM. The 12:30 PM update didn’t run.")
+
+    def test_an_expired_sign_in_says_so_with_the_fix_and_replaces_the_separate_banner(self):
+        refresh = {"signin_expired": "2026-12-21T16:00:00-06:00"}
+        card = self.status(at(16, 20, day=21), at(12, 30, day=21), refresh=refresh)
+        self.assertEqual((card["state"], card["status"]),
+                         ("signin", "Updated 12:30 PM. The Microsoft sign-in expired, so this isn’t updating."))
+        self.assertEqual((card["fix"]["title"], card["fix"]["intro"]),
+                         ("How to fix the Xbox sign-in", "Pat needs to sign in to Microsoft again."))
+        self.assertEqual(dashboard.recent(CFG_REFRESH, at(16, 20, day=21), self.files())["problems"], [])
+
+    def test_a_partial_week_that_has_ended_is_not_this_week(self):
+        self.last_week()
+        self.so_far(datetime.date(2026, 12, 19), 6, at(18, 30, day=24))  # saved for the Dec 26 email
+        self.assertIsNotNone(dashboard.xbox_so_far(CFG_REFRESH, at(9, 0, day=25), self.weeks))
+        self.assertIsNone(dashboard.xbox_so_far(CFG_REFRESH, at(10, 0, day=26), self.weeks))  # Dec 26 starts a new week
+        self.assertIsNone(dashboard.xbox_so_far(CFG_REFRESH, at(9, 0, day=29), self.weeks))
+        # a file whose name fits but whose days belong to an older week is no better
+        self.so_far(datetime.date(2026, 12, 12), 6, at(18, 30, day=18), name="2026-12-26")
+        self.assertIsNone(dashboard.xbox_so_far(CFG_REFRESH, at(10, 0, day=22), self.weeks))
+
+    def test_a_partial_file_is_never_the_last_sent_week(self):
+        self.so_far(datetime.date(2026, 12, 19), 3, at(16, 0, day=21))
+        self.assertIsNone(dashboard.xbox_week(CFG_REFRESH, self.weeks))
+        self.last_week()
+        self.assertEqual(dashboard.xbox_week(CFG_REFRESH, self.weeks)["week_of"], "Dec 12–18")
+
+    def test_a_kid_with_no_play_reads_none_yet_or_no_report_yet(self):
+        self.so_far(datetime.date(2026, 12, 19), 3, at(16, 0, day=21))
+        window = ["2026-12-19", "2026-12-20", "2026-12-21"]
+        saved = json.loads((self.weeks / "2026-12-26.json").read_text())
+        saved["kids"]["Cy"] = {}  # the report covered none of Cy's days
+        (self.weeks / "2026-12-26.json").write_text(json.dumps(saved))
+        ann, ben, cy = dashboard.xbox_so_far(CFG_REFRESH, at(16, 20, day=21), self.weeks)["kids"]
+        self.assertEqual((ben["total_text"], ben["none"], ben["today_text"]), ("None yet", True, None))
+        self.assertEqual((cy["total_text"], cy["none"]), ("No report yet", True))
+        self.assertEqual(window, saved["window"])
+
+    def test_a_single_day_is_one_date(self):
+        self.so_far(datetime.date(2026, 12, 19), 1, at(12, 30, day=19))
+        self.assertEqual(dashboard.xbox_so_far(CFG_REFRESH, at(13, 0, day=19), self.weeks)["week_of"], "Dec 19")
+
+    def test_without_a_week_so_far_the_page_is_what_it_was(self):
+        self.last_week()
+        now = at(7, 0, day=19)  # Saturday morning, before the first slot
+        plain = dashboard.recent(CFG, now, self.files())
+        refreshing = dashboard.recent(CFG_REFRESH, now, self.files())
+        self.assertEqual(refreshing["xbox_so_far"], None)
+        self.assertEqual(dict(refreshing, xbox_note=None), dict(plain, xbox_note=None))
+        self.assertEqual(plain["xbox"]["week_of"], "Dec 12–18")
+        # a refresh that is switched off shows nothing even when its file is there
+        self.so_far(datetime.date(2026, 12, 19), 3, at(16, 0, day=21))
+        self.assertIsNone(dashboard.xbox_so_far(CFG, at(16, 20, day=21), self.weeks))
+
+    def test_the_note_names_the_first_update_when_refreshing_and_the_send_day_when_not(self):
+        self.last_week()
+        now = at(7, 0, day=19)
+        self.assertEqual(dashboard.recent(CFG_REFRESH, now, self.files())["xbox_note"],
+                         {"text": "This week’s play shows here after the 12:30 PM update.", "late": False})
+        self.assertEqual(dashboard.recent(CFG, now, self.files())["xbox_note"],
+                         {"text": "This week’s play shows here after Saturday’s Xbox email.", "late": False})
+
+    def test_a_first_update_that_never_ran_says_so_instead_of_promising_it(self):
+        self.last_week()
+        sent = {"weeks": {"2026-12-19": {"sent_at": "x"}}}
+        self.state.write_text(json.dumps(sent))
+        note = lambda now: dashboard.recent(CFG_REFRESH, now, self.files())["xbox_note"]
+        self.assertFalse(note(at(12, 50, day=19))["late"])  # inside the grace
+        self.assertEqual(note(at(12, 51, day=19)), {"late": True, "text": "The 12:30 PM update didn’t run, so this "
+                                                                           "week’s play isn’t here yet."})
+        self.assertEqual(note(at(9, 0, day=22))["text"], "The Saturday 12:30 PM update didn’t run, so this week’s "
+                                                         "play isn’t here yet.")
+        self.state.write_text(json.dumps({"weeks": {"2026-12-19": {"attempt_at": "2026-12-19T12:20:00-06:00"}}}))
+        self.assertEqual(note(at(9, 0, day=21)), {"late": True, "text": "This week’s play isn’t here yet: updates wait "
+                                                                        "until the weekly email goes out."})
+
+    def test_a_slot_missed_on_an_earlier_day_reads_as_missed(self):
+        fetched = at(18, 30, day=21)  # Monday, the last slot of the day
+        card = self.status(at(11, 0, day=23), fetched)
+        self.assertEqual((card["state"], card["status"]),
+                         ("missed", "Updated Monday 6:30 PM. The Tuesday 12:30 PM update didn’t run."))
+        card = self.status(at(11, 0, day=22), fetched)  # Tuesday morning: the next slot isn't due yet
+        self.assertEqual((card["state"], card["status"]), ("fresh", "Updated Monday 6:30 PM. Next update 12:30 PM."))
+
+    def test_a_one_day_week_does_not_repeat_the_total_as_today(self):
+        self.so_far(datetime.date(2026, 12, 19), 1, at(12, 30, day=19))
+        ann = dashboard.xbox_so_far(CFG_REFRESH, at(13, 0, day=19), self.weeks)["kids"][0]
+        self.assertEqual((ann["total_text"], ann["today_text"]), ("30 min", None))
+
+    def test_a_bad_refresh_at_loses_only_the_week_so_far(self):
+        self.last_week()
+        self.so_far(datetime.date(2026, 12, 19), 3, at(16, 0, day=21))
+        for bad in ("12:30", [1230], ["noon"], {"a": 1}):
+            cfg = dict(CFG, xbox=dict(CFG["xbox"], refresh_at=bad))
+            result = dashboard.recent(cfg, at(16, 20, day=21), self.files())
+            self.assertIsNone(result["xbox_so_far"])
+            self.assertEqual(result["xbox"]["week_of"], "Dec 12–18")
+            self.assertEqual(len(result["recent"]["kids"]), 4)
+
+    def test_a_sign_in_that_expired_for_the_refresh_shows_a_note_when_there_is_no_week_so_far(self):
+        self.state.write_text(json.dumps({"weeks": {"2026-12-12": {"sent_at": "x"}},
+                                          "refresh": {"date": "2026-12-21", "signin_expired": "2026-12-21T12:30:00-06:00"}}))
+        problem = dashboard.xbox_problem(CFG_REFRESH, at(13, 0, day=21), self.state)
+        self.assertEqual((problem["kind"], problem["text"], problem["intro"]),
+                         ("xbox_signin", "The Microsoft sign-in for Xbox expired, so this week’s Xbox time isn’t "
+                                         "updating.", "Pat needs to sign in to Microsoft again."))
+        self.assertEqual(problem["steps"][0][:35], "On a computer with a screen, run `.")
+        self.assertIsNone(dashboard.xbox_problem(CFG, at(13, 0, day=21), self.state))
+        self.assertIsNone(dashboard.xbox_problem(CFG_REFRESH, at(13, 0, day=21), self.state, refresh_note=False))
 
 
 class ServerTest(unittest.TestCase):
