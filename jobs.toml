@@ -2,6 +2,7 @@
 
 [repo]
 label_prefix = "io.github.childish-sambino.homeroom"
+group = "Homeroom"
 # How `lookout deploy` builds the venv on another machine. The local lookout clone goes in last, over the git copy.
 setup = [
     "test -x .venv/bin/python || uv venv --managed-python --python 3.12 .venv",
