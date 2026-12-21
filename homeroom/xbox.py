@@ -34,8 +34,9 @@ lookout only runs interval agents, so the agent runs every 15 minutes and this m
     cleared by a fetch that works, here or in a send. A week whose email hasn't gone out waits for it first, and the
     Saturday send replaces the week's partial file with the final one. A refresh never overwrites a file that isn't
     partial.
-The report covers the current and previous Sunday-to-Saturday weeks, so a late send is missing the Saturday at the
-start of its window; the email shows that day as "No data".
+The report covers the current and previous Monday-to-Sunday weeks (UTC days, rolling over when it is Monday in the
+requested time zone). A Sunday send still covers its whole window, but a send on Monday or later is missing the
+window's Saturday and Sunday; the email shows those days as "No data".
 
 Usage:
     .venv/bin/python -I -m homeroom xbox login      # one time: sign in as the family organizer
@@ -158,9 +159,11 @@ def week_usage(data, window, tz, until=None):
     day that has a clock change works out. Time is summed per game name in seconds and rounded once, and a game
     under half a minute is dropped.
 
-    A day counts when the report covers all of it. With `until` (a moment, for a week still under way) a day counts
-    when the report covers it up to `until`, since nothing after that has happened: on a local Saturday the report's
-    current week ends at midnight UTC, hours before the local day does."""
+    A day counts when the report covers all of it. With `until` (a moment, for a week still under way) the local day
+    that contains `until` counts when the report covers it unbroken from local midnight to some point inside it, and
+    holds the play up to where the coverage ends. The report's weeks are Monday to Sunday in UTC and roll over only
+    once it is Monday in the requested zone, so on a local Sunday evening (after 00:00 UTC Monday) the report ends
+    at midnight UTC, hours before `until`. The evening fills in once the report rolls over and the day is whole."""
     names = game_names(data)
     wanted = set(window)
     seconds, spans = {}, []
@@ -182,13 +185,12 @@ def week_usage(data, window, tz, until=None):
                         per_game = seconds.setdefault(day.isoformat(), {})
                         per_game[name] = per_game.get(name, 0.0) + parse_timespan(hour["usage"])
     covered = merge_spans(spans)
+    under_way = until.astimezone(tz).date() if until is not None else None
     usage = {}
     for day in window:
         start = datetime.datetime.combine(day, datetime.time(), tzinfo=tz).astimezone(UTC)
         end = datetime.datetime.combine(day + datetime.timedelta(days=1), datetime.time(), tzinfo=tz).astimezone(UTC)
-        if until is not None:
-            end = min(end, until.astimezone(UTC))
-        if any(low <= start and end <= high for low, high in covered):
+        if any(low <= start and (start < high if day == under_way else end <= high) for low, high in covered):
             minutes = {name: round(secs / 60) for name, secs in seconds.get(day.isoformat(), {}).items()}
             usage[day.isoformat()] = {name: m for name, m in minutes.items() if m > 0}
     return usage

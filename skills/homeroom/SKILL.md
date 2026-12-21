@@ -82,7 +82,7 @@ Read the tail of `data/duolingo.log` or `data/xbox.log` first.
 - **No follow-up push:** it needs `follow_up_until` in the config, the Pushover secrets (`pushover-user` and `pushover-token-jobs`, or the job's `push_app` token), and a kid the afternoon email showed short. It fires once per kid, the first read after their language XP rises and the lessons reach the goal. `state.json`'s `follow_up` shows what it is watching.
 - **No weekly email:** needs the `weekly` block. A week whose send time passed before the first run after an upgrade is skipped on purpose (`weekly.since` in `state.json`). `homeroom duolingo week --now` sends the latest one by hand.
 - **A count that says "at least N":** that kid's baseline was taken after 00:30, so earlier lessons weren't seen.
-- **Xbox email shows "No data" for the first day:** it was sent after Saturday, and Microsoft's report reaches back only two weeks.
+- **Xbox email shows "No data" for Saturday and Sunday:** it was sent on Monday or later, and Microsoft's report holds only the current and previous Monday-to-Sunday weeks.
 - **Xbox run fails on launch:** the job uses Google Chrome when it's installed and Playwright's bundled Chromium otherwise; without Chrome, run `.venv/bin/playwright install --with-deps chromium`. A sign-in saved by one browser may not carry over to the other, so sign in again after installing or removing Chrome.
 - **The dashboard says the day's count hasn't started:** the duolingo job isn't running on this machine.
 - **An Xbox sign-in note on the dashboard:** refresh the Microsoft sign-in as above; the note clears when a fetch works again, when the week sends, or 3 days after its send time. The note about the week so far (not updating) clears when a refresh or a send works.

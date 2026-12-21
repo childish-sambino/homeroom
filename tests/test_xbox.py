@@ -1,6 +1,6 @@
-"""Tests for homeroom.xbox: duration parsing, stitching the Saturday-to-Friday window across the report's two weeks,
-roster matching, the send schedule, the email (subject, headline, ordering, bars, escaping), and the refresh of the week
-so far. Synthetic data only; nothing touches the network or a browser.
+"""Tests for homeroom.xbox: duration parsing, stitching the Saturday-to-Friday window across the report's two
+Monday-to-Sunday weeks, roster matching, the send schedule, the email (subject, headline, ordering, bars, escaping), and
+the refresh of the week so far. Synthetic data only; nothing touches the network or a browser.
 
     python -m unittest discover -s tests -p 'test_xbox.py' -v
 """
@@ -38,7 +38,7 @@ NAMES = {"x:game1": "Blocks", "x:game2": "Racer"}
 
 
 def week(begin, hours, offset=0.0):
-    """One report week from `begin` (a Sunday). `hours` is {app id: [(hour as the report writes it, usage)]}, where
+    """One report week from `begin` (a Monday, as Microsoft's weeks run, Monday through the Sunday six days later). `hours` is {app id: [(hour as the report writes it, usage)]}, where
     usage is "MM" minutes or a full "HH:MM:SS". The hours are grouped into daily buckets by the report's own date, as
     Microsoft does, so a Chicago evening sits in the next day's bucket."""
     first = datetime.date.fromisoformat(begin)
@@ -61,21 +61,21 @@ def report(previous, current):
 
 
 def full_report():
-    """The report as Microsoft sends it for Sat Dec 19 (UTC buckets; Chicago is six hours behind in December). Sat
-    Dec 12 local is split across both weeks: 12:00 and 13:00 CST in the previous week, 19:00 CST in the current one."""
+    """The report as Microsoft sends it for Sat Dec 19 (UTC buckets; Chicago is six hours behind in December): the
+    weeks Mon Dec 7 to Sun Dec 13 and Mon Dec 14 to Sun Dec 20. Sun Dec 13 local is split across both weeks: 11:00 CST
+    in the previous week, 21:00 CST (03:00 UTC Monday) in the current one."""
     return report(
-        week("2026-12-06", {"x:game1": [("2026-12-12T18:00:00", "60"), ("2026-12-12T19:00:00", "30")],
-                            "x:game2": [("2026-12-12T21:00:00", "20")]}),
-        week("2026-12-13", {"x:game1": [("2026-12-13T01:00:00", "10"),   # Sat Dec 12, 19:00 CST
-                                        ("2026-12-13T17:00:00", "60"),   # Sun 11:00
-                                        ("2026-12-14T03:00:00", "30"),   # Sun 21:00, in Monday's UTC bucket
+        week("2026-12-07", {"x:game1": [("2026-12-12T18:00:00", "60"), ("2026-12-12T19:00:00", "30"),
+                                        ("2026-12-13T01:00:00", "10"),   # Sat Dec 12, 19:00 CST
+                                        ("2026-12-13T17:00:00", "60")],  # Sun 11:00
+                            "x:game2": [("2026-12-12T21:00:00", "20"), ("2026-12-13T20:00:00", "15")]}),
+        week("2026-12-14", {"x:game1": [("2026-12-14T03:00:00", "30"),   # Sun 21:00, in Monday's UTC bucket
                                         ("2026-12-14T15:00:00", "45"),   # Mon 09:00
                                         ("2026-12-16T16:00:00", "60"), ("2026-12-16T17:00:00", "60"),
                                         ("2026-12-16T18:00:00", "10"),
                                         ("2026-12-17T17:00:00", "01"),
                                         ("2026-12-18T17:00:00", "30"),
-                                        ("2026-12-19T05:00:00", "15")],  # Fri Dec 18, 23:00 CST
-                            "x:game2": [("2026-12-13T20:00:00", "15")]}))
+                                        ("2026-12-19T05:00:00", "15")]}))  # Fri Dec 18, 23:00 CST
 
 
 def kid_week(name="Ann", per_day=None):
@@ -107,21 +107,22 @@ class WindowTest(unittest.TestCase):
     def test_days_are_rebucketed_from_utc_hours_into_local_days_across_the_two_report_weeks(self):
         usage = kx.week_usage(full_report(), WINDOW, TZ)
         self.assertEqual(list(usage), [d.isoformat() for d in WINDOW])
-        self.assertEqual(usage["2026-12-12"], {"Blocks": 100, "Racer": 20})  # 60 + 30 from one week, 10 at 01:00 UTC from the next
-        self.assertEqual(usage["2026-12-13"], {"Blocks": 90, "Racer": 15})  # the 03:00 UTC Monday hour is Sunday evening
+        self.assertEqual(usage["2026-12-12"], {"Blocks": 100, "Racer": 20})  # 60 + 30 by UTC date, 10 more at 01:00 UTC
+        self.assertEqual(usage["2026-12-13"], {"Blocks": 90, "Racer": 15})  # 60 from the previous week, 30 from the current
         self.assertEqual(usage["2026-12-14"], {"Blocks": 45})
         self.assertEqual(usage["2026-12-15"], {})  # a quiet day is covered and empty
         self.assertEqual(usage["2026-12-16"], {"Blocks": 130})
         self.assertEqual(usage["2026-12-18"], {"Blocks": 45})  # 30, plus 15 at 05:00 UTC the next morning
 
     def test_play_at_one_utc_lands_on_the_previous_local_day(self):
-        data = report(None, week("2026-12-13", {"x:game1": [("2026-12-14T01:00:00", "40")]}))
+        data = report(week("2026-12-07", {}), week("2026-12-14", {"x:game1": [("2026-12-14T01:00:00", "40")]}))
         usage = kx.week_usage(data, WINDOW, TZ)
         self.assertEqual(usage["2026-12-13"], {"Blocks": 40})
         self.assertEqual(usage["2026-12-14"], {})
 
     def test_the_reports_own_offset_is_honored(self):
-        local = report(None, week("2026-12-13", {"x:game1": [("2026-12-13T19:00:00", "40")]}, offset=-360.0))
+        local = report(week("2026-12-07", {"x:game1": [("2026-12-13T19:00:00", "40")]}, offset=-360.0),
+                       week("2026-12-14", {}, offset=-360.0))
         self.assertEqual(kx.week_usage(local, WINDOW, TZ)["2026-12-13"], {"Blocks": 40})
         self.assertEqual(kx.week_usage(local, WINDOW, TZ)["2026-12-14"], {})
 
@@ -129,46 +130,50 @@ class WindowTest(unittest.TestCase):
         # Clocks fall back at 2 AM on Sun Nov 1 2026: CDT (UTC-5) before, CST (UTC-6) after.
         saturday = datetime.date(2026, 11, 7)
         window = kx.window_dates(saturday)
-        hours = {"x:game1": [("2026-11-01T04:00:00", "10"),   # Sat Oct 31, 23:00 CDT
-                             ("2026-11-01T05:00:00", "20"),   # Sun Nov 1, 00:00 CDT
-                             ("2026-11-02T05:00:00", "30"),   # Sun Nov 1, 23:00 CST
-                             ("2026-11-02T06:00:00", "40")]}  # Mon Nov 2, 00:00 CST
-        data = report(week("2026-10-25", {"x:game1": [("2026-10-31T18:00:00", "05")]}), week("2026-11-01", hours))
+        data = report(week("2026-10-26", {"x:game1": [("2026-10-31T18:00:00", "05"),
+                                                      ("2026-11-01T04:00:00", "10"),   # Sat Oct 31, 23:00 CDT
+                                                      ("2026-11-01T05:00:00", "20")]}),  # Sun Nov 1, 00:00 CDT
+                      week("2026-11-02", {"x:game1": [("2026-11-02T05:00:00", "30"),   # Sun Nov 1, 23:00 CST
+                                                      ("2026-11-02T06:00:00", "40")]}))  # Mon Nov 2, 00:00 CST
         usage = kx.week_usage(data, window, TZ)
         self.assertEqual(usage["2026-10-31"], {"Blocks": 15})
         self.assertEqual(usage["2026-11-01"], {"Blocks": 50})  # a 25-hour day
         self.assertEqual(usage["2026-11-02"], {"Blocks": 40})
 
     def test_a_game_under_half_a_minute_is_dropped_and_a_minute_rounds(self):
-        data = report(None, week("2026-12-13", {"x:game1": [("2026-12-13T17:00:00", "00:00:20"), ("2026-12-14T17:00:00", "00:00:40")]}))
+        data = report(week("2026-12-07", {"x:game1": [("2026-12-13T17:00:00", "00:00:20")]}),
+                      week("2026-12-14", {"x:game1": [("2026-12-14T17:00:00", "00:00:40")]}))
         usage = kx.week_usage(data, WINDOW, TZ)
         self.assertEqual(usage["2026-12-13"], {})
         self.assertEqual(usage["2026-12-14"], {"Blocks": 1})
 
     def test_one_title_under_two_app_ids_is_one_game(self):
-        data = report(None, week("2026-12-13", {"x:game1": [("2026-12-13T17:00:00", "10")]}))
+        data = report(None, week("2026-12-14", {"x:game1": [("2026-12-14T17:00:00", "10")]}))
         data["currentWeekUsage"]["applications"].append({"appId": "x:other", "preferredAppId": "x:other", "displayName": "Blocks"})
         data["currentWeekUsage"]["appUsage"].append({"preferredAppId": "x:other", "dailyApplicationUsages": [
-            {"date": "2026-12-13T00:00:00", "hourlyApplicationUsages": [{"dateTime": "2026-12-13T17:00:00", "usage": "00:05:00"}]}]})
-        self.assertEqual(kx.week_usage(data, WINDOW, TZ)["2026-12-13"], {"Blocks": 15})
+            {"date": "2026-12-14T00:00:00", "hourlyApplicationUsages": [{"dateTime": "2026-12-14T17:00:00", "usage": "00:05:00"}]}]})
+        self.assertEqual(kx.week_usage(data, WINDOW, TZ)["2026-12-14"], {"Blocks": 15})
 
     def test_a_local_day_the_report_only_partly_covers_is_left_out(self):
-        # Only the current week: Sat Dec 12 local began at 06:00 UTC Dec 12, before the report's first hour.
-        current_only = report(None, week("2026-12-13", {"x:game1": [("2026-12-13T17:00:00", "60")]}))
+        # Only the current week: Sun Dec 13 local began at 06:00 UTC Dec 13, before the report's first hour.
+        current_only = report(None, week("2026-12-14", {"x:game1": [("2026-12-14T17:00:00", "60")]}))
         usage = kx.week_usage(current_only, WINDOW, TZ)
-        self.assertNotIn("2026-12-12", usage)
-        self.assertEqual(sorted(usage)[0], "2026-12-13")
-        # Only the previous week: Fri Dec 18 and every day after it ends past the report's last hour.
-        previous_only = report(week("2026-12-06", {"x:game1": [("2026-12-12T18:00:00", "60")]}), None)
-        self.assertEqual(kx.week_usage(previous_only, WINDOW, TZ), {})
+        self.assertNotIn("2026-12-13", usage)
+        self.assertEqual(sorted(usage)[0], "2026-12-14")
+        # Only the previous week: Sun Dec 13 and every day after it ends past the report's last hour.
+        previous_only = report(week("2026-12-07", {"x:game1": [("2026-12-12T18:00:00", "60")]}), None)
+        self.assertEqual(kx.week_usage(previous_only, WINDOW, TZ), {"2026-12-12": {"Blocks": 60}})
+        # The day under way needs the report to reach into it from local midnight: Sun Dec 13 at 8:00 PM CST is
+        # after the current week begins (00:00 UTC Dec 14) but the day started at 06:00 UTC Dec 13.
+        self.assertNotIn("2026-12-13", kx.week_usage(current_only, WINDOW, TZ, until=at(13, 20)))
 
     def test_a_child_with_no_report_has_no_days(self):
         self.assertEqual(kx.week_usage({}, WINDOW, TZ), {})
         self.assertEqual(kx.week_usage({"previousWeekUsage": None, "currentWeekUsage": None}, WINDOW, TZ), {})
 
     def test_an_app_with_no_name_gets_a_plain_one(self):
-        data = report(None, week("2026-12-13", {"x:mystery": [("2026-12-13T17:00:00", "10")]}))
-        self.assertEqual(kx.week_usage(data, WINDOW, TZ)["2026-12-13"], {"An unnamed app": 10})
+        data = report(None, week("2026-12-14", {"x:mystery": [("2026-12-14T17:00:00", "10")]}))
+        self.assertEqual(kx.week_usage(data, WINDOW, TZ)["2026-12-14"], {"An unnamed app": 10})
 
 
 class UserAgentTest(unittest.TestCase):
@@ -637,8 +642,8 @@ class RefreshTest(unittest.TestCase):
         self.dir = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(self.dir))
         self.state, self.weeks = self.dir / "state.json", self.dir / "weeks"
-        so_far = report(week("2026-12-13", {"x:game1": [("2026-12-19T17:00:00", "30")]}),  # Sat Dec 19, 11:00 CST
-                        week("2026-12-20", {"x:game1": [("2026-12-22T22:00:00", "45")]}))  # Tue Dec 22, 16:00 CST
+        so_far = report(week("2026-12-14", {"x:game1": [("2026-12-19T17:00:00", "30")]}),  # Sat Dec 19, 11:00 CST
+                        week("2026-12-21", {"x:game1": [("2026-12-22T22:00:00", "45")]}))  # Tue Dec 22, 16:00 CST
         self.svc = self.Svc([{"first_name": "Ann", "puid": "1", "report": so_far}])
 
     def tick(self, now, cfg=CFG_REFRESH, **kwargs):
@@ -729,31 +734,44 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(len(self.svc.sent), 1)
 
     def saturday_report(self, *hours):
-        """The report for a local Saturday (Dec 19) refresh, after the 8 AM send. Until 6 PM Chicago the report's
-        current week is still the UTC week that ends Saturday midnight; later it is the next one."""
-        evening = any(stamp.startswith("2026-12-20") for stamp, _ in hours)
-        early = [h for h in hours if h[0].startswith("2026-12-19")]
-        late = [h for h in hours if h[0].startswith("2026-12-20")]
-        if evening:
-            return report(week("2026-12-13", {"x:game1": early}), week("2026-12-20", {"x:game1": late}))
-        return report(week("2026-12-06", {}), week("2026-12-13", {"x:game1": early}))
+        """The report for a local Saturday (Dec 19) refresh, after the 8 AM send: the weeks Mon Dec 7 to Sun Dec 13
+        and Mon Dec 14 to Sun Dec 20, so the whole Saturday is in the current one."""
+        return report(week("2026-12-07", {}), week("2026-12-14", {"x:game1": list(hours)}))
 
-    def test_a_saturday_refresh_counts_the_morning_the_report_week_has_not_ended_yet(self):
+    def test_a_saturday_refresh_counts_the_morning(self):
         kx.jsonfile.save(self.state, {"weeks": {"2026-12-19": {"sent_at": at(19, 8, 1).isoformat()}}})
         self.svc.children = [{"first_name": "Ann", "puid": "1", "report": self.saturday_report(("2026-12-19T16:00:00", "50"))}]
         self.tick(at(19, 12, 35))  # Ann played 50 minutes at 10:00 Chicago
         self.assertEqual(self.saved("2026-12-26")["kids"], {"Ann": {"2026-12-19": {"Blocks": 50}}})
 
-    def test_a_saturday_evening_refresh_counts_play_on_both_sides_of_the_utc_week_boundary(self):
+    def test_a_saturday_evening_refresh_counts_play_on_both_sides_of_utc_midnight(self):
         kx.jsonfile.save(self.state, {"weeks": {"2026-12-19": {"sent_at": at(19, 8, 1).isoformat()}}})
         self.svc.children = [{"first_name": "Ann", "puid": "1", "report": self.saturday_report(
             ("2026-12-19T16:00:00", "50"), ("2026-12-20T00:00:00", "25"))}]  # 10:00 and 18:00 Chicago
         self.tick(at(19, 19, 30))
         self.assertEqual(self.saved("2026-12-26")["kids"], {"Ann": {"2026-12-19": {"Blocks": 75}}})
 
+    def test_a_sunday_evening_refresh_counts_the_day_under_way_though_the_report_ends_at_midnight_utc(self):
+        kx.jsonfile.save(self.state, {"weeks": {"2026-12-19": {"sent_at": at(19, 8, 1).isoformat()}}})
+        # Sun Dec 20 at 9:10 PM CST is 03:10 UTC Monday, but the report's current week still ends Dec 21 00:00 UTC.
+        self.svc.children = [{"first_name": "Ann", "puid": "1", "report": report(
+            week("2026-12-07", {}), week("2026-12-14", {"x:game1": [("2026-12-20T16:00:00", "50"),    # 10:00 CST
+                                                                    ("2026-12-20T23:00:00", "30")]}))}]  # 5:00 PM CST
+        self.tick(at(20, 21, 10))
+        self.assertEqual(self.saved("2026-12-26")["kids"], {"Ann": {"2026-12-19": {}, "2026-12-20": {"Blocks": 80}}})
+
+    def test_the_monday_refresh_fills_in_the_sunday_evening_once_the_report_rolls_over(self):
+        kx.jsonfile.save(self.state, {"weeks": {"2026-12-19": {"sent_at": at(19, 8, 1).isoformat()}}})
+        self.svc.children = [{"first_name": "Ann", "puid": "1", "report": report(
+            week("2026-12-14", {"x:game1": [("2026-12-20T16:00:00", "50")]}),    # Sun 10:00 CST
+            week("2026-12-21", {"x:game1": [("2026-12-21T02:00:00", "25")]}))}]  # Sun 8:00 PM CST
+        self.tick(at(21, 12, 35))
+        self.assertEqual(self.saved("2026-12-26")["kids"],
+                         {"Ann": {"2026-12-19": {}, "2026-12-20": {"Blocks": 75}, "2026-12-21": {}}})
+
     def test_a_weekday_refresh_counts_todays_play_so_far(self):
         self.svc.children = [{"first_name": "Ann", "puid": "1", "report": report(
-            week("2026-12-13", {}), week("2026-12-20", {"x:game1": [("2026-12-23T16:00:00", "20")]}))}]  # 10:00 Chicago
+            week("2026-12-14", {}), week("2026-12-21", {"x:game1": [("2026-12-23T16:00:00", "20")]}))}]  # 10:00 Chicago
         self.tick(at(23, 12, 35))
         self.assertEqual(self.saved("2026-12-26")["kids"]["Ann"]["2026-12-23"], {"Blocks": 20})
 
