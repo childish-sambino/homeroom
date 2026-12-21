@@ -7,7 +7,8 @@ their language courses, the recipients, the send time, and `fixer` (the parent w
 live in data/config.json (gitignored).
 
 A lesson counts when it moves the kid's progress on a level of their language course: one for each finished session
-on a level (a skill, story, or unit review, never a chest), plus one when a level turns legendary (purple). Replaying
+on a level (a skill, story, or unit review, never a chest), plus one when a level turns legendary (purple), plus one
+for a level that turns passed without a finished session (Duolingo marks a unit review passed that way). Replaying
 a finished level or the practice hub doesn't move it. The count is made level by level, so each baseline keeps every
 level's finished sessions and state, and a day's row in data/history.jsonl lists the levels that moved. Passing means
 at least required_lessons new ones since the day's baseline.
@@ -140,15 +141,18 @@ def path_levels(course):
                 yield level.get("id") or f"{s}.{u}.{i}", level
 
 
+FINISHED_STATES = ("passed", "legendary", "completed")
+
+
 def level_progress(course):
     """({level key: [finished sessions, state]}, {level key: [name, type]}) for the levels that have progress: any
-    level but a chest with a finished session or a legendary state. A level not listed counts as [0, "locked"]."""
+    level but a chest with a finished session or a finished state. A level not listed counts as [0, "locked"]."""
     levels, names = {}, {}
     for key, level in path_levels(course):
         if level.get("type") == "chest":
             continue
         sessions = int(level.get("finishedSessions") or 0)
-        if sessions > 0 or level.get("state") == "legendary":
+        if sessions > 0 or level.get("state") in FINISHED_STATES:
             levels[key] = [sessions, level.get("state")]
             names[key] = [" ".join(str(level.get("debugName") or "").split()) or "an unnamed level", level.get("type")]
     return levels, names
@@ -292,8 +296,8 @@ def is_late(snapshot, day, tz):
 
 def count_lessons(base, current):
     """(new lessons, the levels that moved) between two snapshots. A level counts its new finished sessions, plus one
-    when it newly turned legendary. The moved levels are in path order, each {"name", "type", "sessions",
-    "legendary"}. A snapshot without per-level progress (a baseline from before it was saved) counts by the score
+    when it newly turned legendary, or one when it newly turned passed with no new session (a unit review records
+    none). The moved levels are in path order, each {"name", "type", "sessions", "legendary", "passed"}. A snapshot without per-level progress (a baseline from before it was saved) counts by the score
     difference and has no list of levels, which is None."""
     if "levels" not in base or "levels" not in current:
         return max(0, current["score"] - base["score"]), None
@@ -303,10 +307,11 @@ def count_lessons(base, current):
         before = base["levels"].get(key, [0, "locked"])
         gained = max(0, sessions - before[0])
         legendary = state == "legendary" and before[1] != "legendary"
-        if gained or legendary:
+        passed = not gained and not legendary and state in FINISHED_STATES and before[1] not in FINISHED_STATES
+        if gained or legendary or passed:
             name, type_ = names.get(key, [key, None])
-            moved.append({"name": name, "type": type_, "sessions": gained, "legendary": legendary})
-    return sum(m["sessions"] + m["legendary"] for m in moved), moved
+            moved.append({"name": name, "type": type_, "sessions": gained, "legendary": legendary, "passed": passed})
+    return sum(m["sessions"] + m["legendary"] + m.get("passed", False) for m in moved), moved
 
 
 # ---- Minutes by subject ----
@@ -1078,7 +1083,7 @@ def lessons_report(cfg, state, now, svc):
             print("  This baseline came from before levels were saved, so only the total is known.")
         for m in moved or []:
             bits = ([f"{m['sessions']} session{'' if m['sessions'] == 1 else 's'}"] if m["sessions"] else []) + (
-                ["turned legendary"] if m["legendary"] else [])
+                ["turned legendary"] if m["legendary"] else []) + (["passed"] if m.get("passed") else [])
             label = f"{m['name']} ({m['type']})" if m["type"] else m["name"]
             print(f"  {label}: {', '.join(bits)}")
     return 0

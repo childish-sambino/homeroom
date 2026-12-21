@@ -237,9 +237,9 @@ class TickTest(unittest.TestCase):
         ann = json.loads(self.paths[1].read_text().splitlines()[0])
         self.assertEqual(ann["new_lessons"], 4)
         self.assertEqual(ann["levels"], [
-            {"name": "Unit 4, story 4", "type": "story", "sessions": 0, "legendary": True},
-            {"name": "Unit 21, skill 1", "type": "skill", "sessions": 2, "legendary": False},
-            {"name": "Unit 22, story 4", "type": "story", "sessions": 1, "legendary": False}])
+            {"name": "Unit 4, story 4", "type": "story", "sessions": 0, "legendary": True, "passed": False},
+            {"name": "Unit 21, skill 1", "type": "skill", "sessions": 2, "legendary": False, "passed": False},
+            {"name": "Unit 22, story 4", "type": "story", "sessions": 1, "legendary": False, "passed": False}])
 
     def test_a_baseline_after_half_past_midnight_is_late(self):
         self.run_tick(at(7, 10, day=18), everyone(100))
@@ -672,10 +672,23 @@ class LevelCountTest(unittest.TestCase):
         total, moved = kd.count_lessons(base, current)
         self.assertEqual(total, 4)
         self.assertEqual(moved, [
-            {"name": "Unit 4, story 4", "type": "story", "sessions": 0, "legendary": True},
-            {"name": "Unit 21, skill 1", "type": "skill", "sessions": 2, "legendary": False},
-            {"name": "Unit 22, story 4", "type": "story", "sessions": 1, "legendary": False}])
+            {"name": "Unit 4, story 4", "type": "story", "sessions": 0, "legendary": True, "passed": False},
+            {"name": "Unit 21, skill 1", "type": "skill", "sessions": 2, "legendary": False, "passed": False},
+            {"name": "Unit 22, story 4", "type": "story", "sessions": 1, "legendary": False, "passed": False}])
         self.assertEqual(current["score"] - base["score"], total)
+
+    def test_a_unit_review_passed_without_a_recorded_session_counts_once_and_only_on_the_day_it_passed(self):
+        course = realistic_course()
+        review = course["pathSectioned"][2]["units"][0]["levels"][6]
+        self.assertEqual(review["type"], "unit_review")
+        base = course_snap(course)
+        review.update(state="passed", finishedSessions=0)
+        current = course_snap(course)
+        total, moved = kd.count_lessons(base, current)
+        self.assertEqual(total, 1)
+        self.assertEqual(moved, [{"name": "Unit 21, unit_review 7", "type": "unit_review", "sessions": 0,
+                                  "legendary": False, "passed": True}])
+        self.assertEqual(kd.count_lessons(current, course_snap(course))[0], 0)
 
     def test_levels_without_progress_are_not_kept_and_chests_never_are(self):
         levels, names = kd.level_progress(realistic_course())
