@@ -547,8 +547,42 @@ class RunTest(unittest.TestCase):
         self.assertIn(kx.LOGIN_COMMAND, str(caught.exception))
         state = kx.jsonfile.load(self.state)["weeks"]["2026-12-19"]
         self.assertNotIn("sent_at", state)
+        self.assertEqual(state["signin_expired"], at(19, 8, 0).isoformat())
         self.assertIsNone(self.tick(at(19, 8, 30)))  # inside the hour: the browser isn't relaunched
         self.assertEqual(len(self.svc.sent), 0)
+
+    def test_a_fetch_that_fails_another_way_is_not_called_an_expired_sign_in(self):
+        def boom():
+            raise kx.XboxError("Microsoft answered HTTP 404 for /x")
+
+        self.svc.fetch = boom
+        with self.assertRaises(kx.XboxError):
+            self.tick(at(19, 8, 0))
+        week = kx.jsonfile.load(self.state)["weeks"]["2026-12-19"]
+        self.assertIn("attempt_at", week)
+        self.assertNotIn("signin_expired", week)
+
+    def test_a_fetch_that_works_again_clears_the_expired_sign_in_mark(self):
+        children = self.svc.children
+        self.svc.fetch = lambda: (_ for _ in ()).throw(kx.SignInExpired())
+        with self.assertRaises(kx.SignInExpired):
+            self.tick(at(19, 8, 0))
+        self.assertIn("signin_expired", kx.jsonfile.load(self.state)["weeks"]["2026-12-19"])
+        self.svc.fetch = lambda: children
+        self.tick(at(19, 9, 5))
+        week = kx.jsonfile.load(self.state)["weeks"]["2026-12-19"]
+        self.assertNotIn("signin_expired", week)
+        self.assertIn("sent_at", week)
+
+    def test_an_expired_sign_in_on_a_dry_run_or_a_forced_send_writes_no_state(self):
+        def boom():
+            raise kx.SignInExpired()
+
+        self.svc.fetch = boom
+        for kwargs in (dict(dry_run=True), dict(force=True)):
+            with self.assertRaises(kx.SignInExpired):
+                self.tick(at(19, 8, 0), **kwargs)
+            self.assertFalse(self.state.exists())
 
     def test_a_failure_after_sendmail_counts_as_sent_and_is_not_retried(self):
         def fail(subject, text, html_body):

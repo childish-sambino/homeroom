@@ -244,6 +244,11 @@ class Duolingo:
         """Just the course map, a small request. Two tries, so a read every 5 minutes gives up quickly in an outage."""
         return course_map(self._get(kid, "/2023-05-23/users/{id}?fields=courses", attempts=2))
 
+    def courses_and_streak(self, kid):
+        """The course map and the streak, one small request. Two tries, like courses()."""
+        user = self._get(kid, "/2023-05-23/users/{id}?fields=courses,streak", attempts=2)
+        return course_map(user), streak_days(user.get("streak"))
+
     def day_summary(self, kid, day):
         query = urllib.parse.urlencode({"startDate": day, "endDate": day, "timezone": self.cfg["timezone"]})
         data = self._get(kid, f"/2017-06-30/users/{{id}}/xp_summaries?{query}")
@@ -1058,6 +1063,14 @@ def send_digest(cfg, state, baseline, now, svc, *, force, dry_run, save):
     return text
 
 
+def level_line(m):
+    """One moved level from count_lessons, like "Unit 21, skill 1 (skill): 2 sessions"."""
+    bits = ([f"{m['sessions']} session{'' if m['sessions'] == 1 else 's'}"] if m["sessions"] else []) + (
+        ["turned legendary"] if m["legendary"] else []) + (["passed"] if m.get("passed") else [])
+    label = f"{m['name']} ({m['type']})" if m["type"] else m["name"]
+    return f"{label}: {', '.join(bits)}"
+
+
 def lessons_report(cfg, state, now, svc):
     """Print the lessons counted so far today for each kid, level by level. Saves nothing. Returns the exit code."""
     tz, today = now.tzinfo, now.date().isoformat()
@@ -1082,10 +1095,7 @@ def lessons_report(cfg, state, now, svc):
         if moved is None:
             print("  This baseline came from before levels were saved, so only the total is known.")
         for m in moved or []:
-            bits = ([f"{m['sessions']} session{'' if m['sessions'] == 1 else 's'}"] if m["sessions"] else []) + (
-                ["turned legendary"] if m["legendary"] else []) + (["passed"] if m.get("passed") else [])
-            label = f"{m['name']} ({m['type']})" if m["type"] else m["name"]
-            print(f"  {label}: {', '.join(bits)}")
+            print(f"  {level_line(m)}")
     return 0
 
 

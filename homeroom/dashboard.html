@@ -1,0 +1,527 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#234038" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1A2E29" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-title" content="Homeroom">
+<title>Homeroom</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23234038'/%3E%3Cpath d='M16 4.6l3.4 7.2 7.9 1-5.8 5.4 1.5 7.8L16 22l-7 4 1.5-7.8-5.8-5.4 7.9-1z' fill='%23F2B705' stroke='%237A5600' stroke-width='1.4' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+:root {
+  color-scheme: light;
+  --ground: #EFF3F1; --board: #234038; --board-ink: #F3F6F2; --board-red: #F6A59E;
+  --ink: #1E2B27; --ink-2: #56655F; --rule: #C5D0CB;
+  --gold: #F2B705; --gold-line: #7A5600; --on-gold: #1E2B27;
+  --blue: #2D5DA6; --red: #B3261E; --bar: #234038; --track: #D5DED9;
+  --display: ui-rounded, "SF Pro Rounded", system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --ground: #1A2E29; --board: #234038; --board-ink: #F3F6F2; --board-red: #F6A59E;
+    --ink: #F3F6F2; --ink-2: #A9B8B1; --rule: #34504A;
+    --blue: #8FB3F0; --red: #F28B82; --bar: #8FB0A4; --track: #2C4540;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-variant-numeric: tabular-nums; touch-action: manipulation; }
+::selection { background: var(--board); color: var(--board-ink); }
+@media (prefers-color-scheme: dark) { ::selection { background: var(--bar); color: #1A2E29; } }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.vh { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+code { font: 0.9em ui-monospace, "SF Mono", Menlo, monospace; overflow-wrap: anywhere; }
+h1, h2, h3, .display { font-family: var(--display); font-weight: 600; margin: 0; }
+p { margin: 0; }
+.sub { color: var(--ink-2); font-size: 14px; }
+
+.band { background: var(--board); color: var(--board-ink); }
+.band-in { max-width: 1040px; margin: 0 auto; padding: 14px 16px 12px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 12px; align-items: baseline; }
+.band h1 { font-size: 22px; }
+.band #date { font-size: 15px; text-align: right; }
+.band #check { grid-column: 1 / -1; font-size: 14px; opacity: .92; min-height: 21px; }
+.band #check.bad { color: var(--board-red); opacity: 1; }
+
+main { max-width: 1040px; margin: 0 auto; padding: 18px 16px 56px; }
+@media (min-width: 600px) { main, .band-in { padding-left: 20px; padding-right: 20px; } }
+.cols { display: grid; gap: 32px; }
+@media (min-width: 900px) { .cols { grid-template-columns: 420px minmax(0, 1fr); gap: 48px; align-items: start; } }
+
+.verdict { font: 600 22px/1.3 var(--display); margin: 0 0 14px; overflow-wrap: anywhere; }
+.verdict.problem { color: var(--red); }
+
+.roll { margin: 0 0 12px; }
+.roll:empty { display: none; }
+details.kid { border-top: 1px solid var(--rule); }
+details.kid:last-child { border-bottom: 1px solid var(--rule); }
+details.kid > summary { list-style: none; cursor: pointer; display: grid; grid-template-columns: minmax(0, 6.2rem) auto minmax(0, 1fr) 14px; gap: 2px 10px; align-items: center; padding: 11px 0; min-height: 48px; }
+details.kid > summary::-webkit-details-marker { display: none; }
+.name { font: 600 22px/1.2 var(--display); overflow-wrap: anywhere; min-width: 0; }
+.stars { display: flex; align-items: center; gap: 3px; }
+.star { width: 22px; height: 22px; flex: none; transform: rotate(var(--tilt, 0deg)); overflow: visible; }
+.star path { fill: none; stroke: var(--blue); stroke-width: 1.6; stroke-linejoin: round; }
+.star.on path { fill: var(--gold); stroke: var(--gold-line); stroke-width: 1.4; }
+.star.dash path { stroke: var(--ink-2); stroke-dasharray: 2.6 2.6; }
+@keyframes stamp { from { transform: rotate(var(--tilt, 0deg)) scale(1.15); } to { transform: rotate(var(--tilt, 0deg)) scale(1); } }
+.star.stamp { animation: stamp 200ms ease-out; }
+@media (prefers-reduced-motion: reduce) { .star.stamp { animation: none; } }
+.extra { font: 600 15px var(--display); margin-left: 2px; }
+.status { font: 600 16px/1.2 var(--display); text-align: right; overflow-wrap: anywhere; min-width: 0; }
+.kid.togo .status { color: var(--blue); }
+.kid.unknown .status { color: var(--ink-2); }
+.kid.unknown.bad .status { color: var(--red); }
+.chev { width: 8px; height: 8px; border: solid var(--ink-2); border-width: 0 2px 2px 0; transform: rotate(45deg); margin: -3px 0 0 2px; justify-self: end; }
+details[open] > summary .chev { transform: rotate(225deg); margin-top: 3px; }
+.line { grid-column: 1 / -1; font-size: 14px; overflow-wrap: anywhere; }
+.line.problem { color: var(--red); font-weight: 600; }
+.line.note { color: var(--blue); }
+.body { padding: 2px 0 14px; font-size: 15px; }
+.body p { margin: 0 0 4px; }
+.body .muted { color: var(--ink-2); font-size: 14px; }
+.body h4 { font: 600 14px var(--display); margin: 8px 0 2px; }
+.body ul { margin: 0; padding-left: 20px; font-size: 14px; }
+.body .detail { color: var(--red); }
+
+details.fix { margin: 0 0 10px; font-size: 15px; }
+details.fix > summary { list-style: none; cursor: pointer; font: 600 15px var(--display); min-height: 44px; display: flex; align-items: center; gap: 10px; color: var(--red); }
+details.fix > summary::-webkit-details-marker { display: none; }
+details.fix > summary::before { content: ""; flex: none; width: 7px; height: 7px; border: solid var(--ink-2); border-width: 0 2px 2px 0; transform: rotate(-45deg); margin: 0 2px 0 3px; }
+details.fix[open] > summary::before { transform: rotate(45deg); }
+details.fix .body { padding-left: 18px; }
+details.fix ol { margin: 4px 0 0; padding-left: 20px; }
+details.fix li { margin: 3px 0; overflow-wrap: anywhere; }
+.fresh { font-size: 13px; color: var(--ink-2); margin: 4px 0 0; }
+.fresh.bad { color: var(--red); font-weight: 600; }
+.fresh:empty { display: none; }
+
+.weeks h2, section.xbox h2 { font-size: 20px; margin: 0 0 2px; }
+.weeks .sub { margin-bottom: 12px; }
+.wk-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 14px; }
+.wk h3 { font-size: 18px; }
+.wk .sum { font-size: 12.5px; color: var(--ink-2); line-height: 1.3; margin: 1px 0 6px; min-height: 2.6em; }
+table.days { table-layout: fixed; border-collapse: separate; border-spacing: 2px; margin: -2px; width: calc(100% + 4px); }
+table.days th { font: 600 10px/1 system-ui, sans-serif; color: var(--ink-2); padding: 0 0 2px; text-align: center; }
+table.days th.ws { width: 24px; text-align: left; padding: 0; font-weight: 500; line-height: 1.05; }
+table.days td { padding: 0; }
+.c { display: flex; align-items: center; justify-content: center; aspect-ratio: 1 / 1; border-radius: 5px; font: 700 12px/1 var(--display); border: 1.5px solid transparent; }
+@media (min-width: 900px) { .c { font-size: 15px; border-radius: 7px; } table.days { border-spacing: 3px; width: calc(100% + 6px); margin: -3px; } table.days th.ws { width: 46px; font-size: 11px; white-space: nowrap; } }
+.c.met { background: var(--gold) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2.3l2.9 6.2 6.8.9-5 4.7 1.3 6.7L12 17.4 6 20.8l1.3-6.7-5-4.7 6.8-.9z' fill='%23FADA6E'/%3E%3C/svg%3E") center / 92% no-repeat; color: var(--on-gold); border-color: var(--gold-line); }
+.c.short { color: var(--blue); border-color: var(--blue); }
+.c.nodata, .c.pending { border: 1.5px dashed var(--ink-2); color: var(--ink-2); }
+.c.today { box-shadow: 0 0 0 2px var(--ink); }
+.c.future { border-color: transparent; }
+.legend { list-style: none; margin: 14px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; color: var(--ink-2); }
+.legend li { display: flex; align-items: center; gap: 6px; }
+.legend .c { width: 18px; aspect-ratio: auto; height: 18px; font-size: 11px; flex: none; }
+.note-red { color: var(--red); font-weight: 600; font-size: 14px; margin: 0 0 6px; }
+.note-red:empty { display: none; }
+
+section.xbox { margin-top: 36px; }
+table.xbox { width: 100%; border-collapse: collapse; margin-top: 8px; }
+table.xbox th, table.xbox td { text-align: left; vertical-align: middle; padding: 9px 8px 9px 0; }
+table.xbox thead th { font: 600 13px system-ui, sans-serif; color: var(--ink-2); padding-bottom: 4px; }
+table.xbox tbody th { font: 600 19px/1.2 var(--display); width: 22%; overflow-wrap: anywhere; }
+table.xbox td.tot { width: 26%; font-weight: 600; white-space: nowrap; }
+table.xbox td.tot small { display: block; font-weight: 400; font-size: 13px; color: var(--ink-2); }
+table.xbox tr.games td { padding: 0 0 10px; font-size: 14px; color: var(--ink-2); overflow-wrap: anywhere; border-bottom: 1px solid var(--rule); }
+table.xbox tr.main th, table.xbox tr.main td { padding-bottom: 2px; }
+table.xbox tr.main.empty th, table.xbox tr.main.empty td { padding-bottom: 9px; border-bottom: 1px solid var(--rule); }
+.track { height: 10px; border-radius: 5px; background: var(--track); overflow: hidden; }
+.track i { display: block; height: 100%; background: var(--bar); border-radius: 5px; }
+.xbox-note { margin: 10px 0 0; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header class="band">
+  <div class="band-in">
+    <h1>Homeroom</h1>
+    <p id="date"></p>
+    <p id="check"></p>
+  </div>
+</header>
+<main>
+  <div class="cols">
+    <section aria-label="Today">
+      <p id="verdict" class="verdict" role="status" aria-live="polite">Checking Duolingo…</p>
+      <div id="kids" class="roll"></div>
+      <div id="fixes"></div>
+      <p id="fresh" class="fresh"></p>
+      <p id="fresh-alert" class="fresh bad" role="alert"></p>
+    </section>
+
+    <section class="weeks" aria-labelledby="recent-h">
+      <h2 id="recent-h">Last three weeks</h2>
+      <p id="recent-sub" class="sub"></p>
+      <p id="recent-note" class="note-red"></p>
+      <div id="recent" class="wk-grid"></div>
+      <ul id="legend" class="legend" aria-label="What the days mean"></ul>
+    </section>
+  </div>
+
+  <section id="xbox-section" class="xbox" aria-labelledby="xbox-h" hidden>
+    <h2 id="xbox-h">Xbox</h2>
+    <div id="xbox"></div>
+    <p class="sub" style="margin-top:10px">This week’s play shows here after Saturday’s Xbox email.</p>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const el = (tag, text, cls) => { const node = document.createElement(tag); if (text != null) node.textContent = text; if (cls) node.className = cls; return node; };
+const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
+const SVG = "http://www.w3.org/2000/svg";
+const STAR = "M12 2.3l2.9 6.2 6.8.9-5 4.7 1.3 6.7L12 17.4 6 20.8l1.3-6.7-5-4.7 6.8-.9z";
+const TILTS = [-5, 4, -3, 5, -4, 3, -5, 4, -3, 5];
+
+// Replace a region only when what it shows has changed, so a refresh keeps focus, selection, and scroll.
+const shown = {};
+function put(id, signature, build) {
+  const key = typeof signature === "string" ? signature : JSON.stringify(signature);
+  if (shown[id] === key) return;
+  shown[id] = key;
+  const built = build();
+  $(id).replaceChildren(...(Array.isArray(built) ? built : built == null ? [] : [built]));
+}
+
+let today = null, recent = null, todayError = null, recentError = null;
+let lastOk = null, failingSince = null, inflight = false, timer = null, prevStates = null;
+const opened = new Set();
+
+for (const id of ["kids", "fixes", "xbox"]) {
+  $(id).addEventListener("toggle", event => {
+    const key = event.target.dataset && event.target.dataset.open;
+    if (!key) return;
+    if (event.target.open) opened.add(key); else opened.delete(key);
+  }, true);
+}
+
+async function getJSON(path) {
+  let response;
+  try {
+    response = await fetch(path, {cache: "no-store", redirect: "manual"});
+  } catch (err) {
+    throw new Error("not answering");
+  }
+  if (response.type === "opaqueredirect" || response.status === 0) throw new Error("not answering");
+  let body;
+  try {
+    body = await response.json();
+  } catch (err) {
+    throw new Error("not answering");
+  }
+  if (!response.ok) {
+    const failure = new Error((body && body.error) || "Something went wrong.");
+    failure.answered = true;
+    throw failure;
+  }
+  return body;
+}
+
+async function load() {
+  if (inflight) return;
+  inflight = true;
+  clearTimeout(timer);
+  let plain = false;
+  const settle = async (path, onOk, onFail) => {
+    try {
+      onOk(await getJSON(path));
+    } catch (err) {
+      if (err.answered) onFail(err.message); else plain = true;
+    }
+    renderAll();
+  };
+  await Promise.all([
+    settle("/api/recent", data => { recent = data; recentError = null; }, message => { recentError = message; }),
+    settle("/api/today", data => { today = data; todayError = null; }, message => { todayError = message; }),
+  ]);
+  inflight = false;
+  if (plain) failingSince = failingSince || Date.now();
+  else { failingSince = null; lastOk = Date.now(); }
+  freshness();
+  if (!document.hidden) timer = setTimeout(load, 60000);
+}
+
+function renderAll() {
+  renderHeader();
+  renderToday();
+  renderRecent();
+  renderXbox();
+}
+
+function renderHeader() {
+  const dateText = (today && today.date_text) || (recent && recent.date_text);
+  if (dateText) $("date").textContent = dateText;
+  const check = $("check");
+  check.textContent = (today && today.check_text) || "";
+  check.className = today && today.check_ok === false ? "bad" : "";
+}
+
+function star(on, index, dashed, stamp) {
+  const svg = document.createElementNS(SVG, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", "star" + (on ? " on" : "") + (dashed ? " dash" : "") + (stamp ? " stamp" : ""));
+  svg.style.setProperty("--tilt", TILTS[index % TILTS.length] + "deg");
+  const path = document.createElementNS(SVG, "path");
+  path.setAttribute("d", STAR);
+  svg.append(path);
+  return svg;
+}
+
+function stars(k, stamp) {
+  const row = el("span", null, "stars");
+  row.setAttribute("aria-hidden", "true");
+  const filled = Math.min(k.lessons || 0, k.required);
+  for (let i = 0; i < k.required; i++) row.append(star(i < filled, i, k.lessons == null, stamp && i === k.required - 1));
+  if ((k.lessons || 0) > k.required) row.append(el("span", "+" + (k.lessons - k.required), "extra"));
+  return row;
+}
+
+function code(parent, text) {
+  text.split("`").forEach((part, i) => {
+    if (i % 2) { const node = el("code", part); node.translate = false; parent.append(node); }
+    else parent.append(document.createTextNode(part));
+  });
+  return parent;
+}
+
+function kidRow(k, stamp) {
+  const row = el("details", null, "kid " + k.state + (k.problem && k.problem.kind !== "untracked" ? " bad" : ""));
+  row.dataset.open = "kid:" + k.key;
+  row.open = opened.has(row.dataset.open);
+  const summary = el("summary");
+  summary.append(el("span", k.name, "name"), stars(k, stamp));
+  summary.append(el("span", k.lessons == null ? "no count" : k.lessons + " of " + plural(k.required, "lesson"), "vh"),
+                 el("span", k.status, "status"));
+  const chev = el("span", null, "chev");
+  chev.setAttribute("aria-hidden", "true");
+  summary.append(chev);
+  if (k.problem) summary.append(el("span", k.problem.text, "line problem"));
+  else if (k.push_text && k.state === "togo") summary.append(el("span", k.push_text, "line note"));
+  row.append(summary);
+  const body = el("div", null, "body");
+  if (k.title) body.append(el("p", k.title, "muted"));
+  if (k.count_text) body.append(el("p", k.count_text));
+  if (k.problem && k.problem.detail) body.append(el("p", k.problem.detail, "detail"));
+  for (const text of [k.minutes_text, k.streak_text, k.late_text, k.state !== "togo" ? k.push_text : null]) {
+    if (text) body.append(el("p", text));
+  }
+  if (k.levels && k.levels.length) {
+    body.append(el("h4", "Units worked on (" + k.levels.length + ")"));
+    const list = el("ul");
+    for (const line of k.levels) list.append(el("li", line));
+    body.append(list);
+  }
+  if (!body.children.length) body.append(el("p", "Nothing to show yet.", "muted"));
+  row.append(body);
+  return row;
+}
+
+function placeholderRow(k, required) {
+  return kidRow({key: k.key, name: k.name, title: null, state: "unknown", status: "Checking…", lessons: null, required,
+                 count_text: null, late_text: null, levels: null, minutes_text: null, streak_text: null, push_text: null,
+                 problem: null}, false);
+}
+
+function fixBlock(fix) {
+  const box = el("details", null, "fix");
+  box.dataset.open = "fix:" + fix.kind + ":" + (fix.key || "");
+  box.open = opened.has(box.dataset.open);
+  box.append(el("summary", fix.title));
+  const body = el("div", null, "body");
+  body.append(el("p", fix.intro));
+  const list = el("ol");
+  for (const step of fix.steps) list.append(code(el("li"), step));
+  body.append(list);
+  box.append(body);
+  return box;
+}
+
+function renderToday() {
+  const verdict = $("verdict");
+  let text = null, cls = "verdict";
+  if (todayError) { text = todayError; cls += " problem"; }
+  else if (today && today.message) { text = today.message; cls += today.message_problem ? " problem" : ""; }
+  else if (today) { text = today.verdict; cls += today.check_ok === false ? " problem" : ""; }
+  if (text != null) {
+    put("verdict", text, () => document.createTextNode(text));
+    verdict.className = cls;
+  }
+  if (today && !todayError) {
+    const states = {}, stamped = new Set();
+    for (const k of today.kids) {
+      states[k.key] = k.state;
+      if (k.state === "done" && prevStates && prevStates[k.key] && prevStates[k.key] !== "done") stamped.add(k.key);
+    }
+    prevStates = states;
+    put("kids", today.kids, () => today.kids.map(k => kidRow(k, stamped.has(k.key))));
+    put("fixes", today.fixes || [], () => (today.fixes || []).map(fixBlock));
+  } else if (recent && !today) {
+    put("kids", ["loading", recent.kids, recent.required], () => recent.kids.map(k => placeholderRow(k, recent.required)));
+  }
+}
+
+function todayCard(key) {
+  return today ? (today.kids.find(k => k.key === key) || null) : null;
+}
+
+function dayCell(day, key) {
+  const box = el("span", null, "c");
+  const note = el("span", null, "vh");
+  if (day.when === "future") {
+    box.classList.add("future");
+    note.textContent = day.label + ": not yet";
+    return [box, note];
+  }
+  let text = "";
+  if (day.when === "today") {
+    box.classList.add("today");
+    const card = todayCard(key);
+    if (!card || card.state === "unknown" || card.lessons == null) {
+      box.classList.add("pending");
+      note.textContent = "Today, " + day.label + ": not counted yet";
+    } else {
+      box.classList.add(card.state === "done" ? "met" : "short");
+      text = String(card.lessons);
+      note.textContent = "Today, " + day.label + ": " + plural(card.lessons, "lesson") + (card.state === "done" ? ", goal met" : " so far, short of the goal");
+    }
+  } else if (day.lessons == null) {
+    box.classList.add("nodata");
+    note.textContent = day.label + ": no data";
+  } else {
+    box.classList.add(day.goal ? "met" : "short");
+    text = String(day.lessons);
+    note.textContent = day.label + ": " + plural(day.lessons, "lesson") + (day.goal ? ", goal met" : ", short of the goal") + (day.minutes != null ? ", " + day.minutes + " min" : "");
+  }
+  box.textContent = text;
+  box.title = note.textContent;
+  box.setAttribute("aria-hidden", "true");
+  return [box, note];
+}
+
+function gridKid(k, data) {
+  const box = el("div", null, "wk");
+  box.append(el("h3", k.name), el("p", k.summary, "sum"));
+  const table = el("table", null, "days");
+  table.append(el("caption", k.name + ", " + data.range_text, "vh"));
+  const thead = el("thead"), head = el("tr");
+  head.append(el("th", null, "ws"));
+  for (const w of data.weekdays) { const th = el("th", w); th.scope = "col"; head.append(th); }
+  thead.append(head);
+  table.append(thead);
+  const body = el("tbody");
+  for (let r = 0; r < k.days.length; r += 7) {
+    const row = el("tr");
+    const start = el("th", data.week_starts[r / 7], "ws");
+    start.scope = "row";
+    row.append(start);
+    for (const day of k.days.slice(r, r + 7)) {
+      const td = el("td");
+      td.append(...dayCell(day, k.key));
+      row.append(td);
+    }
+    body.append(row);
+  }
+  table.append(body);
+  box.append(table);
+  return box;
+}
+
+const LEGEND = [["met", "Goal met"], ["short", "Short of the goal"], ["nodata", "No data"], ["pending today", "Today, not counted yet"]];
+
+function renderRecent() {
+  $("recent-note").textContent = recentError && recent ? "Couldn’t refresh these weeks (" + recentError + "); this is the last copy that loaded." : "";
+  if (recentError && !recent) {
+    put("recent", ["error", recentError], () => el("p", recentError, "note-red"));
+    return;
+  }
+  if (!recent) return;
+  $("recent-sub").textContent = "New lessons each day, goal " + recent.required + ". Weeks run Saturday to Friday.";
+  const states = recent.recent.kids.map(k => { const c = todayCard(k.key); return c ? c.state + ":" + c.lessons : null; });
+  put("recent", [recent.recent, states, recent.required], () => recent.recent.kids.map(k => gridKid(k, recent.recent)));
+  put("legend", "legend", () => LEGEND.map(([cls, label]) => {
+    const item = el("li");
+    const swatch = el("span", cls === "met" ? "4" : cls === "short" ? "2" : "", "c " + cls);
+    swatch.setAttribute("aria-hidden", "true");
+    item.append(swatch, document.createTextNode(label));
+    return item;
+  }));
+}
+
+function renderXbox() {
+  const x = recent && recent.xbox, problems = (recent && recent.problems) || [];
+  $("xbox-section").hidden = !x && !problems.length;
+  if (!x && !problems.length) return;
+  $("xbox-h").textContent = x ? "Xbox, " + x.week_of : "Xbox";
+  put("xbox", [x, problems], () => {
+    const out = [];
+    for (const p of problems) {
+      const note = el("div", null, "xbox-note");
+      note.append(el("p", p.text, "note-red"), fixBlock(p));
+      out.push(note);
+    }
+    if (x) {
+      const table = el("table", null, "xbox");
+      table.append(el("caption", "Xbox time by kid, " + x.week_of, "vh"));
+      const head = el("tr");
+      for (const label of ["Kid", "Week", "Compared with the most-played kid"]) { const th = el("th", label); th.scope = "col"; head.append(th); }
+      const thead = el("thead");
+      thead.append(head);
+      table.append(thead);
+      for (const k of x.kids) {
+        const body = el("tbody");
+        const none = !k.games.length;
+        const row = el("tr", null, "main" + (none ? " empty" : ""));
+        const name = el("th", k.name);
+        name.scope = "row";
+        const total = el("td", k.total_text, "tot");
+        if (k.average_text) total.append(el("small", k.average_text));
+        const bar = el("td");
+        if (!none) {
+          const track = el("div", null, "track");
+          const fill = el("i");
+          fill.style.width = (k.total_percent || 0) + "%";
+          track.append(fill);
+          track.setAttribute("aria-hidden", "true");
+          bar.append(track);
+        }
+        row.append(name, total, bar);
+        body.append(row);
+        if (!none) {
+          const games = el("tr", null, "games");
+          const cell = el("td", k.games.map(g => g.name + " " + g.text).join(" · "));
+          cell.colSpan = 3;
+          games.append(cell);
+          body.append(games);
+        }
+        table.append(body);
+      }
+      out.push(table);
+    }
+    return out;
+  });
+}
+
+function freshness() {
+  if (failingSince) {
+    const minutes = Math.max(1, Math.round((Date.now() - failingSince) / 60000));
+    const text = "The dashboard hasn’t answered for " + minutes + " min. Reload the page; you may need to sign in again.";
+    put("fresh", "", () => null);
+    put("fresh-alert", text, () => document.createTextNode(text));
+  } else {
+    put("fresh-alert", "", () => null);
+    const text = today && today.check_ok != null ? "Duolingo is checked at most every 2 minutes while this page is open." : "";
+    put("fresh", text, () => text ? document.createTextNode(text) : null);
+  }
+}
+
+setInterval(freshness, 15000);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearTimeout(timer); else load();
+});
+load();
+</script>
+</body>
+</html>

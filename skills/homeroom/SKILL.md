@@ -1,6 +1,6 @@
 ---
 name: homeroom
-description: Run and maintain homeroom, the emails that report whether the kids did their Duolingo (daily, and a weekly summary) and how much Xbox they played. Use when asked whether the kids did their Duolingo today, how many lessons a kid did and which ones counted, to preview or resend any of the emails, to refresh an expired Duolingo token or Microsoft sign-in, to change the config (recipients, send time, lesson goal, kids), to read the daily history in history.jsonl, or to troubleshoot a missing or failing email from the logs.
+description: Run and maintain homeroom, the emails that report whether the kids did their Duolingo (daily, and a weekly summary) and how much Xbox they played. Use when asked whether the kids did their Duolingo today, how many lessons a kid did and which ones counted, to preview or resend any of the emails, to refresh an expired Duolingo token or Microsoft sign-in, to change the config (recipients, send time, lesson goal, kids), to read the daily history in history.jsonl, or the family dashboard (what it shows, why a kid reads Can't count or Not counted today, a fix note, restarting it), or to troubleshoot a missing or failing email from the logs.
 ---
 
 # Homeroom
@@ -13,13 +13,13 @@ Run every command from the homeroom checkout, with its venv: `.venv/bin/homeroom
 .venv/bin/homeroom duolingo --dry-run   # fetch and print the subject and plain text now; sends nothing, saves no state
 .venv/bin/homeroom duolingo --now       # send now; doesn't use up the scheduled send
 .venv/bin/homeroom duolingo lessons     # today's counted lessons per kid, level by level; sends and saves nothing
-.venv/bin/homeroom duolingo panel status   # the Jobs page's "Duolingo today" card as JSON: live lessons, minutes, streak, push; cached 2 minutes in data/panel-cache.json
 .venv/bin/homeroom duolingo week --dry-run   # the weekly Duolingo email; also writes tmp/email-preview/duolingo-weekly.html
 .venv/bin/homeroom duolingo week --now  # send the latest Saturday's week now
 .venv/bin/homeroom xbox --dry-run       # also writes tmp/email-preview/xbox-weekly.html
 .venv/bin/homeroom xbox --now           # send the latest Saturday's week now
 .venv/bin/homeroom xbox fetch           # each kid's minutes per day and game, as JSON
 .venv/bin/homeroom xbox login           # sign in to Microsoft in a browser window (needs the user at the keyboard)
+.venv/bin/homeroom dashboard           # serve the family dashboard on http://localhost:8768/ (the dashboard job runs this)
 ```
 
 Use `--dry-run` first. `--now` sends a real email to the parents, so ask before running it.
@@ -31,10 +31,10 @@ Use `--dry-run` first. `--now` sends a real email to the parents, so ask before 
 | `config.json` | timezone, send time, lesson goal, sender, recipients, `fixer`, the kids (`name`, `key`, `language_course`, optional `xbox_name`), `measure_hours` (when runs read the kids' courses to split minutes), `follow_up_until` (when the finished-late push stops), and the `weekly` (`send_day`, `send_at`) and `xbox` (`to`, `send_day`, `send_at`) blocks. `config.example.json` in the checkout shows the shape. |
 | `state.json` | Today's baseline per kid (with each level's finished sessions and state), `baseline.measure` (the day's running minutes split per kid), `follow_up` (the kids the email showed short, and whether each was pushed), `weekly` (`since` and which weeks went out), and whether today's email went (`sent`, or `mail_failed`). |
 | `history.jsonl` | One row per kid per finished day: `date`, `kid`, `new_lessons`, `xp_by_course`, `xp_by_subject`, `partial` (the baseline came after 00:30, so the count is a lower bound), and from the day the split went in `levels` (the levels that moved: name, type, sessions, legendary), `minutes`, `minutes_by_course` (minutes by course id; `other` is time no XP explains) with `course_info` (each course's subject and title), `words_total` (null when unknown), and `chess` (`elo`, `wins`, `losses`, `draws`). A row from before those fields lacks them, and the weekly email shows "No data" for it. |
-| `panel-cache.json` | The Jobs page card's last answer (2 minutes). Safe to delete. |
-| `xbox-state.json`, `xbox/<saturday>.json` | Which Xbox weeks went out, and each sent week's minutes per kid, day, and game. |
+| `dashboard-cache.json` | The dashboard's last Duolingo answer (2 minutes) and each kid's last full read. Safe to delete. |
+| `xbox-state.json`, `xbox/<saturday>.json` | Which Xbox weeks went out, and when a run found the Microsoft sign-in expired, and each sent week's minutes per kid, day, and game. |
 | `xbox/chrome-profile/` | The saved Microsoft sign-in. |
-| `duolingo.log`, `xbox.log`, `panel.log` | Job logs (`panel.log` is the Jobs page card's: a switch flipped there logs why it did nothing). A log over about 1 MB moves to `<log>.1`. |
+| `duolingo.log`, `xbox.log`, `dashboard.log` | Job logs. `duolingo.log` and `xbox.log` move to `<log>.1` past about 1 MB; `dashboard.log` isn't rotated. |
 
 To answer "did the kids do their Duolingo today", run `homeroom duolingo --dry-run` and read the status rows, or read yesterday and earlier from `history.jsonl`. A kid met the goal when `new_lessons` is at least `required_lessons` in the config. The weekly email reads the same rows.
 
@@ -64,18 +64,19 @@ When the Xbox run fails with "the Microsoft sign-in expired", the user runs `.ve
 ```sh
 .venv/bin/lookout install duolingo     # every 5 minutes via launchd
 .venv/bin/lookout install xbox         # every 15 minutes
+.venv/bin/lookout install dashboard    # the family dashboard, kept running
 .venv/bin/lookout check                # validate jobs.toml
 .venv/bin/lookout off duolingo         # and `on`, `uninstall`
 ```
 
-lookout's Jobs page, `lookout serve`, shows both with their logs, and a live "Duolingo today" card (`[panels.duolingo]` in `jobs.toml`) that reads each kid's progress on every refresh, at most every 2 minutes. To answer "did the kids do their Duolingo today" quickly, open that card or run `homeroom duolingo panel status`. Its switches do nothing.
+lookout's Jobs page, `lookout serve`, shows all three with their logs. The dashboard job serves the page, and `curl -s -H 'Host: localhost:8768' http://127.0.0.1:8768/api/today` prints today's cards as JSON (one live read per kid at most every 2 minutes). To answer "did the kids do their Duolingo today" quickly, use that or `homeroom duolingo lessons`.
 
 ## Troubleshooting
 
 Read the tail of `data/duolingo.log` or `data/xbox.log` first.
 
 - **No email at send time:** `state.json` shows `sent` or `mail_failed` for today. If the day's first run came after `send_at` (a fresh install, or a Mac asleep since before midnight), that day is skipped on purpose. The log says "baseline came after ...".
-- **"Can't tell" for a kid:** a rejected or missing token (refresh it) or a Duolingo outage (it retries every 30 minutes for the baseline, and the next day recovers).
+- **"Can't tell" in the email, "Can't count" on the dashboard:** a rejected or missing token (refresh it) or a Duolingo outage (it retries every 30 minutes for the baseline, and the next day recovers).
 - **A kid says they did N lessons:** run `homeroom duolingo lessons` for today, or read the `levels` field of yesterday's row in `history.jsonl`. It names each level that moved, with its sessions and whether it turned legendary. A baseline from before levels were saved prints only the total.
 - **Minutes show "other":** time with no XP rise to explain it, or time on the clock before a late baseline (one taken after 00:30). A day's seconds are shared by the XP that rose between readings, and the send and the rollover each read once more, so runs a sleeping Mac missed still split by XP share when it wakes. A day with no minutes at all means the day's total couldn't be read.
 - **No follow-up push:** it needs `follow_up_until` in the config, the Pushover secrets (`pushover-user` and `pushover-token-jobs`, or the job's `push_app` token), and a kid the afternoon email showed short. It fires once per kid, the first read after their language XP rises and the lessons reach the goal. `state.json`'s `follow_up` shows what it is watching.
@@ -83,4 +84,7 @@ Read the tail of `data/duolingo.log` or `data/xbox.log` first.
 - **A count that says "at least N":** that kid's baseline was taken after 00:30, so earlier lessons weren't seen.
 - **Xbox email shows "No data" for the first day:** it was sent after Saturday, and Microsoft's report reaches back only two weeks.
 - **Xbox run fails on launch:** the job uses Google Chrome when it's installed and Playwright's bundled Chromium otherwise; without Chrome, run `.venv/bin/playwright install --with-deps chromium`. A sign-in saved by one browser may not carry over to the other, so sign in again after installing or removing Chrome.
+- **The dashboard says the day's count hasn't started:** the duolingo job isn't running on this machine.
+- **An Xbox sign-in note on the dashboard:** refresh the Microsoft sign-in as above; the note clears when a fetch works again, when the week sends, or 3 days after its send time.
+- **The page says it hasn't answered:** check `data/dashboard.log`, and on a published page, reload to sign in again.
 - **Gmail refused the login:** the day's sends stop (`mail_failed`) and one crash push goes out. Store a fresh app password.

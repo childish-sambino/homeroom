@@ -19,3 +19,6 @@ homeroom = "homeroom.cli:main"
 
 [tool.setuptools]
 packages = ["homeroom"]
+
+[tool.setuptools.package-data]
+homeroom = ["dashboard.html"]

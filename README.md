@@ -2,7 +2,7 @@
 
 Homeroom emails parents about their kids' screen time. Each afternoon it sends a Duolingo check for each kid: did they finish the day's new language lessons, and if not, who to nudge. Each Saturday morning it sends a weekly Duolingo summary and an Xbox summary: the games each kid played every day of the past week, and for how long. When a kid the afternoon email showed short finishes later, it pushes a note to the parents' phone.
 
-It runs as two background jobs on a Mac or a Linux server, set up with [lookout](https://github.com/childish-sambino/lookout). lookout's Jobs page also shows a live "Duolingo today" card.
+It runs as three background jobs (the Duolingo check, the Xbox week, and a dashboard page) on a Mac or a Linux server, set up with [lookout](https://github.com/childish-sambino/lookout). The dashboard is a family dashboard, a read-only page that answers "did the kids do their lessons today" at a glance.
 
 ## What the emails say
 
@@ -32,11 +32,26 @@ Microsoft has no public API for Xbox play time either. Homeroom drives a headles
 
 lookout runs interval agents only, so each job wakes on a timer (every 5 minutes for Duolingo, every 15 for Xbox) and decides whether there is anything to do. Outside `measure_hours` most Duolingo runs exit without touching the network, and the Xbox job doesn't between its sends. The weekly Duolingo email is a second step of the Duolingo run, after the day's rollover has written Friday's row. A Mac that was asleep at send time sends on wake. A failing run retries later without sending twice, and a send that failed after the message may have gone out counts as sent.
 
-## The Duolingo today card
+## The family dashboard
 
-`jobs.toml` declares a lookout panel, "Duolingo today", so the Jobs page shows each kid's progress right now. Each kid's line has the new lessons toward the day's goal (`3 of 4 Spanish lessons, 1 to go`), the minutes split by subject as the email shows them, the streak, and, for a kid the afternoon email showed short, whether the evening push went out. A kid whose token is rejected shows the same sign-in message as the email, in red, and the other kids still show. Before the day's baseline exists, the card says so.
+A page on the machine running the jobs, `http://localhost:8768/`. It shows, in order:
 
-Opening or refreshing the page reads Duolingo once per kid (a large request, about 8 MB), so the answer is kept in `data/panel-cache.json` for 2 minutes, and refreshes in that time read nothing. The reads run side by side and stop waiting after 40 seconds, under lookout's 60. The card changes no state. The page draws an on/off switch on every item of a panel; this one's do nothing. `homeroom duolingo panel status` prints the card's JSON.
+- the answer in a sentence, then one row per kid: a gold star for each lesson that counted toward the goal (the same count as the email), and a tap for the minutes by subject, the streak, the units worked on, and whether the evening push went out;
+- when a kid's Duolingo sign-in expired, one line on that row and a collapsible "How to fix" addressed to the fixer in the config;
+- the last three weeks of lessons per kid, in rows that match the weekly email's Saturday-to-Friday weeks;
+- last week's Xbox time per kid and game, the same numbers as the Saturday email, with a note and steps when the Microsoft sign-in expired.
+
+It only reads: nothing on it sends email or changes anything.
+
+For Duolingo it makes one small request per kid at most every 2 minutes, and the large course read (about 8 MB) only when that kid's language XP moved. That is safe because a lesson always earns language XP, the same rule the evening push uses. The answer is kept in `data/dashboard-cache.json`, and a kid's large read is repeated after 15 minutes even when the XP hasn't moved, in case a level count lagged. A page in a background tab or on a locked phone stops asking.
+
+Xbox is the last week the Saturday email sent. The page never signs in to Microsoft, so the current week isn't there.
+
+A kid's Duolingo token is checked on every read. The Microsoft sign-in is checked only by the Saturday run, which records `signin_expired` in `data/xbox-state.json` (a later successful fetch clears it); the note shows while that week can still be sent.
+
+To publish it, the page answers only to `Host: localhost:8768` or `127.0.0.1:8768`, so a tunnel or reverse proxy must send that Host (with cloudflared, set `httpHostHeader: localhost:8768` on the route) and must put a sign-in in front, since the page shows the kids' names and activity. Don't publish it without one.
+
+`homeroom dashboard --port N` picks another port.
 
 ## Requirements
 
@@ -87,6 +102,7 @@ Everything private goes in `data/` in the clone (gitignored). The scheduled jobs
    ```sh
    .venv/bin/lookout install duolingo
    .venv/bin/lookout install xbox
+   .venv/bin/lookout install dashboard
    ```
    If the Duolingo job's first run of the day comes after the send time, that day is skipped, since every kid would read zero lessons.
 
@@ -105,11 +121,11 @@ The first saves the profile's Microsoft cookies as the `xbox-session` secret, an
 
 ```sh
 homeroom duolingo [week|lessons] [--dry-run] [--now]
-homeroom duolingo panel status
 homeroom xbox [--dry-run] [--now]
 homeroom xbox login
 homeroom xbox export-session
 homeroom xbox fetch
+homeroom dashboard [--port N]
 ```
 
 `python -I -m homeroom ...` does the same. This is what the launchd agents run.
@@ -120,10 +136,10 @@ homeroom xbox fetch
 | `--now` | Send now, whatever the time or whether it already went. It doesn't use up the scheduled send. For `duolingo week` and Xbox it sends the latest Saturday's week. |
 | `duolingo week` | Preview or send the weekly Duolingo email. Needs `--dry-run` or `--now`. |
 | `duolingo lessons` | List the lessons counted so far today for each kid, level by level. Sends and saves nothing. |
-| `duolingo panel status` | Print the Jobs page card's items as JSON, from the 2-minute cache or a fresh read. Saves no Duolingo state. |
 | `xbox login` | Open the browser to sign in to Microsoft. |
 | `xbox export-session` | Save the sign-in's Microsoft cookies as the `xbox-session` secret, for a server. |
 | `xbox fetch` | Print each kid's minutes per day and game as JSON. |
+| `dashboard` | Serve the family dashboard on 127.0.0.1 (port 8768 unless `--port`). Reads only. |
 
 ## Files
 
@@ -134,10 +150,10 @@ All in `data/`:
 | `config.json` | Your settings. |
 | `state.json` | Duolingo's day baseline and send record, the day's running minutes split, the follow-ups and whether each pushed, and which weekly emails went out. |
 | `history.jsonl` | One row per kid per day: `date`, `kid`, `new_lessons`, `xp_by_course`, `xp_by_subject`, `partial`, and, from the day the split went in, `levels` (the levels that moved), `minutes`, `minutes_by_course` (minutes by course id, with `other` for time no XP explains) and `course_info` (each of those courses' subject and title), `words_total` (null when unknown), and `chess` (rating and lifetime record). Minutes are left out of a row when the day's total couldn't be read. |
-| `panel-cache.json` | The Jobs page card's last answer, good for 2 minutes. Safe to delete. |
-| `xbox-state.json`, `xbox/<saturday>.json` | Which Xbox weeks went out, and each sent week's minutes. |
+| `dashboard-cache.json` | The dashboard's last Duolingo answer (2 minutes) and each kid's last full read. Safe to delete. |
+| `xbox-state.json`, `xbox/<saturday>.json` | Which Xbox weeks went out, and when a run found the Microsoft sign-in expired, and each sent week's minutes. |
 | `xbox/chrome-profile/` | The saved Microsoft sign-in, and on a server which `xbox-session` export it last loaded. |
-| `duolingo.log`, `xbox.log`, `panel.log` | The job logs, and the card's (a switch flipped on the page logs why it did nothing). |
+| `duolingo.log`, `xbox.log`, `dashboard.log` | The job logs. The first two move to `<log>.1` past about 1 MB; `dashboard.log` isn't rotated. |
 
 ## Trying it against a copy of the data
 

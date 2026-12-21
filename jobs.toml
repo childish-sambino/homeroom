@@ -1,4 +1,4 @@
-# homeroom's two launchd jobs, for lookout (install, on/off, the Jobs page).
+# homeroom's jobs, for lookout (install, on/off, the Jobs page).
 
 [repo]
 label_prefix = "io.github.childish-sambino.homeroom"
@@ -41,10 +41,17 @@ command = ["{python}", "-I", "-m", "homeroom", "xbox"]
 interval = 900
 log = "data/xbox.log"
 
-# The Duolingo today card: read-only, so the switches the page draws on its items do nothing. No `hosts`, like the
-# duolingo job it reads the state of.
-[panels.duolingo]
-title = "Duolingo today"
-about = "Each kid's progress today, read live when the page loads: new language lessons toward the day's goal, minutes split by subject as the daily email shows them, the streak, and whether the evening follow-up push went out. Each refresh reads Duolingo once per kid, at most every 2 minutes (data/panel-cache.json). It only reports; the switches do nothing."
-command = ["{python}", "-I", "-m", "homeroom", "duolingo", "panel"]
-log = "data/panel.log"
+# The family dashboard, a read-only page on this machine. It answers only to Host localhost:8768 or 127.0.0.1:8768, so a
+# tunnel or proxy that publishes it must send that Host and put a sign-in in front. No `hosts`, like the duolingo job
+# whose state it reads.
+[jobs.dashboard]
+title = "Homeroom dashboard"
+about = "Serves the family dashboard on http://localhost:8768/: each kid's Duolingo lessons today toward the goal, minutes by subject, streak, and the evening push, read live at most every 2 minutes (data/dashboard-cache.json); the last three weeks of lessons and minutes from data/history.jsonl; last week's Xbox time per game from data/xbox/; and a fix note when a kid's Duolingo token or the Microsoft sign-in has expired. It only reports: nothing on it sends email or changes a setting."
+secrets = ["duolingo-token-*"]
+
+[[jobs.dashboard.agents]]
+name = "dashboard"
+command = ["{python}", "-I", "-m", "homeroom", "dashboard"]
+keep_alive = true
+throttle = 60
+log = "data/dashboard.log"

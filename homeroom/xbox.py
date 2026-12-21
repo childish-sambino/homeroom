@@ -22,7 +22,8 @@ lookout only runs interval agents, so the agent runs every 15 minutes and this m
   - Before this week's send time, or after the week was sent: exit without launching a browser.
   - At or after send time, within a few days of it (a Mac asleep Saturday morning sends on wake): fetch, build, send,
     record the week in data/xbox-state.json, and keep the week's minutes in data/xbox/<saturday>.json.
-    A failing week retries at most once an hour.
+    A failing week retries at most once an hour; a run that finds the sign-in expired records `signin_expired` on
+    the week, which the family dashboard shows, and a later fetch that works clears it.
 The report covers the current and previous Sunday-to-Saturday weeks, so a late send is missing the Saturday at the
 start of its window; the email shows that day as "No data".
 
@@ -661,7 +662,16 @@ def tick(cfg, state_path, now, svc, *, force=False, dry_run=False, weeks_dir=WEE
         record(state, day, attempt_at=now.isoformat())
         jsonfile.save(state_path, state, indent=None)
     window = window_dates(day)
-    kids = collect(cfg, svc.fetch(), window)
+    try:
+        children = svc.fetch()
+    except SignInExpired:
+        if not (force or dry_run):  # the dashboard shows this until the week sends or is skipped
+            record(state, day, signin_expired=now.isoformat())
+            jsonfile.save(state_path, state, indent=None)
+        raise
+    if not (force or dry_run) and (state.get("weeks") or {}).get(day.isoformat(), {}).pop("signin_expired", None):
+        jsonfile.save(state_path, state, indent=None)  # the sign-in works again, so the dashboard's banner clears
+    kids = collect(cfg, children, window)
     if not kids:
         raise XboxError("the family roster has no children")
     subject, text, html_body = build_email(kids, window)
