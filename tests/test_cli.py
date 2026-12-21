@@ -44,8 +44,18 @@ class DispatchTest(unittest.TestCase):
             xbox.assert_called_once_with(command, **kwargs)
             duolingo.assert_not_called()
 
+    def test_the_panel_gets_the_verb_lookout_appends_and_runs_no_job(self):
+        for argv, verb in ((["duolingo", "panel", "status"], "status"), (["duolingo", "panel", "on", "--all"], "on"),
+                           (["duolingo", "panel", "off", "ann"], "off"), (["duolingo", "panel"], None)):
+            with mock.patch("homeroom.duolingo_panel.run", return_value=0) as panel:
+                duolingo, xbox = self.dispatch(argv)
+            panel.assert_called_once_with(verb)
+            duolingo.assert_not_called()
+            xbox.assert_not_called()
+
     def test_an_unknown_job_or_action_is_a_usage_error(self):
-        for argv in ([], ["kids"], ["xbox", "logout"], ["duolingo", "login"], ["duolingo", "week"]):
+        for argv in ([], ["kids"], ["xbox", "logout"], ["duolingo", "login"], ["duolingo", "week"],
+                     ["duolingo", "lessons", "status"], ["duolingo", "--all"]):
             with self.assertRaises(SystemExit) as caught, mock.patch("sys.stderr"):
                 cli.main(argv)
             self.assertEqual(caught.exception.code, 2)

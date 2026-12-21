@@ -13,6 +13,7 @@ DATA = Path(os.environ.get("HOMEROOM_DATA") or ROOT / "data")
 CONFIG = DATA / "config.json"
 STATE = DATA / "state.json"
 HISTORY = DATA / "history.jsonl"
+PANEL_CACHE = DATA / "panel-cache.json"
 XBOX_STATE = DATA / "xbox-state.json"
 WEEKS = DATA / "xbox"  # one <saturday>.json of each sent week's minutes
 PROFILE = Path(os.environ.get("HOMEROOM_XBOX_PROFILE") or DATA / "xbox/chrome-profile")

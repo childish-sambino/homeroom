@@ -39,3 +39,11 @@ name = "xbox"
 command = ["{python}", "-I", "-m", "homeroom", "xbox"]
 interval = 900
 log = "data/xbox.log"
+
+# The Duolingo today card: read-only, so the switches the page draws on its items do nothing. No `hosts`, like the
+# duolingo job it reads the state of.
+[panels.duolingo]
+title = "Duolingo today"
+about = "Each kid's progress today, read live when the page loads: new language lessons toward the day's goal, minutes split by subject as the daily email shows them, the streak, and whether the evening follow-up push went out. Each refresh reads Duolingo once per kid, at most every 2 minutes (data/panel-cache.json). It only reports; the switches do nothing."
+command = ["{python}", "-I", "-m", "homeroom", "duolingo", "panel"]
+log = "data/panel.log"

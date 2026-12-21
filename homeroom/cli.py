@@ -9,9 +9,12 @@ def parser():
 
     duolingo = commands.add_parser("duolingo", help="the daily and weekly Duolingo emails",
                                    description="Email the daily Duolingo progress check for each kid, and a weekly summary.")
-    duolingo.add_argument("command", nargs="?", choices=("week", "lessons"),
+    duolingo.add_argument("command", nargs="?", choices=("week", "lessons", "panel"),
                           help="week: preview or send the weekly email (needs --dry-run or --now); "
-                               "lessons: list today's counted lessons per kid; none: the job run")
+                               "lessons: list today's counted lessons per kid; "
+                               "panel: the Jobs page's read-only \"Duolingo today\" card, `panel status`; none: the job run")
+    duolingo.add_argument("verb", nargs="*", metavar="VERB", help=argparse.SUPPRESS)  # what lookout appends to `panel`
+    duolingo.add_argument("--all", action="store_true", help=argparse.SUPPRESS)  # lookout's `on --all`, which the panel refuses
     duolingo.add_argument("--dry-run", action="store_true",
                           help="print the email instead of sending (the weekly one too, with an HTML preview); save no state")
     duolingo.add_argument("--now", action="store_true",
@@ -35,6 +38,11 @@ def main(argv=None):
     if args.job == "duolingo":
         if args.command == "week" and not (args.dry_run or args.now):
             parser().error("duolingo week needs --dry-run or --now")
+        if args.command == "panel":
+            from homeroom import duolingo_panel
+            return duolingo_panel.run(args.verb[0] if args.verb else None)
+        if args.verb or args.all:
+            parser().error("only duolingo panel takes a verb")
         from homeroom import duolingo
         return duolingo.run(args.command, dry_run=args.dry_run, now=args.now)
     from homeroom import xbox
