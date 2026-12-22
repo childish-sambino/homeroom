@@ -1,17 +1,20 @@
-"""Email a daily Duolingo progress check for each kid, and a weekly one.
+"""Count each kid's Duolingo lessons for the day, push when they finish, and email the daily check.
 
-At send_at (1:55 PM by default) the job emails a short status per kid: whether they've finished the day's new
+At send_at, when the config has one, the job emails a short status per kid: whether they've finished the day's new
 language lessons, language XP, other subjects' XP, minutes (split by subject), and streak. The email is HTML with a
-plain-text part, a verdict line first, then a status row per kid and a details section per kid. Who the kids are,
-their language courses, the recipients, the send time, and `fixer` (the parent who runs the token command, optional)
-live in data/config.json (gitignored).
+plain-text part, a verdict line first, then a status row per kid and a details section per kid. Without send_at there
+is no daily email; the pushes and the dashboard don't depend on it. Who the kids are, their language courses, the
+recipients, the send time, and `fixer` (the parent who runs the token command, optional) live in data/config.json
+(gitignored).
 
 A lesson counts when it moves the kid's progress on a level of their language course: one for each finished session
 on a level (a skill, story, or unit review, never a chest), plus one when a level turns legendary (purple), plus one
 for a level that turns passed without a finished session (Duolingo marks a unit review passed that way). Replaying
 a finished level or the practice hub doesn't move it. The count is made level by level, so each baseline keeps every
-level's finished sessions and state, and a day's row in data/history.jsonl lists the levels that moved. Passing means
-at least required_lessons new ones since the day's baseline.
+level's finished sessions and state, and a day's row in data/history.jsonl lists the levels that moved. A kid's day is
+done at required_lessons new ones since the day's baseline, counting any carried over from earlier days: with a
+`carry_over` block, extra lessons count toward the next day (homeroom.history). A kid whose carry covers the whole goal
+is on a free day, done even when the count can't be read.
 
 Duolingo reports one time total per day for all subjects. So that the email can split it, the agent reads each kid's
 courses every run during measure_hours (07:00 to 22:00 by default), a small request. When a course's XP rose since
@@ -23,17 +26,19 @@ lookout only runs interval agents, so the agent runs every 5 minutes and this mo
   - First run of a new local day: snapshot every kid (language progress per level and each course's XP) as the day's
     baseline. The previous day's totals (new snapshot minus old baseline, with the final minutes split, words
     learned, and the chess rating) go to data/history.jsonl, one row per kid that answered both times. A kid that
-    didn't answer is retried every 30 minutes until the email goes out.
+    didn't answer is retried every 30 minutes until the email goes out, or without an email until the end of
+    measure_hours.
   - At or after send_at, once a day: take current snapshots, build the email, and send it, even when some or all of
-    the kids' data couldn't be fetched. The kids it showed short are remembered as follow-ups.
-  - Inside measure_hours: read each kid's courses to keep the minutes split. Until follow_up_until, when a kid the
-    email showed short does language XP, count their lessons again, and push to the phone once when they reach the
-    goal.
+    the kids' data couldn't be fetched.
+  - Inside measure_hours: read each kid's courses to keep the minutes split, and push to the phone once a day for a kid
+    whose sign-in expired. Until follow_up_until, count each kid's lessons once, then again when their language XP
+    rises (and once more on the next run, since the count can trail the XP), and push once when they have done
+    what the day needs.
   - After the daily step, the weekly Duolingo email (homeroom.duolingo_week) gets its turn on the same run.
   - Otherwise: exit without touching the network.
-State is data/state.json. A kid whose token is missing or rejected doesn't stop the others; the email says
-that kid's sign-in expired and shows the steps and command to refresh it. A rejected or missing Gmail password
-stops the day's sends (the run fails, which pushes once) so the 5-minute runs don't repeat the whole fetch all
+State is data/state.json. A kid whose token is missing or rejected doesn't stop the others; the email and the
+dashboard say that kid's sign-in expired and show the steps and command to refresh it. A rejected or missing Gmail
+password stops the day's sends (the run fails, which pushes once) so the 5-minute runs don't repeat the whole fetch all
 afternoon.
 
 Keychain items:
@@ -69,6 +74,7 @@ from zoneinfo import ZoneInfo
 from lookout import joblog, jsonfile, keychain
 from lookout import push as pushover
 
+from homeroom import history
 from homeroom.config import load_config as load_kids_config
 from homeroom.mail import (FIX_PANEL, FONT, INK, MONO, NUDGE_AMBER, PATH_GREEN, SLATE, TRACK, MailAttempted,
                            MailRejected, page_html, send_mail, td)
@@ -537,15 +543,15 @@ def clock12(when):
     return f"{when.hour % 12 or 12}:{when.minute:02d} {'AM' if when.hour < 12 else 'PM'}"
 
 
-def kid_result(kid, base, current, summary, tz, day, measured=None):
+def kid_result(kid, base, current, summary, tz, day, measured=None, carried=0, carry_over=None):
     """What the email says about one kid. `base` and `current` are snapshots; either can be None after a failure.
-    `lessons` is None when the count is unknown. `late_at` is set when the baseline came late, which makes
-    `lessons` a lower bound. `measured` is the day's running minutes split, already advanced to `summary`; `parts` is
+    `lessons` is None when the count is unknown. `carried` is the lessons carried into the day, and `carry_over` the
+    config's block, or None. `late_at` is set when the baseline came late, which makes `lessons` a lower bound. `measured` is the day's running minutes split, already advanced to `summary`; `parts` is
     the minutes by part (see part_key), or None when there's no split. `extra_rows` are (label, value, style) rows the email
     adds after Streak."""
     result = {"name": kid["name"], "key": kid["key"], "error": None, "lessons": None, "xp": {}, "minutes": None,
               "parts": None, "streak": None, "title": clean_title(course_title(kid.get("language_course"))),
-              "late_at": None, "extra_rows": []}
+              "late_at": None, "extra_rows": [], "carried": carried, "carry_over": carry_over}
     if current is None:
         return result
     result["streak"] = current["streak"]
@@ -564,10 +570,49 @@ def kid_result(kid, base, current, summary, tz, day, measured=None):
     return result
 
 
+def short_by(r, required):
+    """The lessons a kid with a known count still needs today, the carried ones counted."""
+    return history.still_needed(r["lessons"], r["carried"], required)
+
+
+def extra_lessons(r, required):
+    """The "+N" for a kid with a known count: what will carry to tomorrow as things stand, or without carry-over every
+    lesson past the goal."""
+    over = r["carried"] + r["lessons"] - required
+    if over <= 0:
+        return 0
+    if not r["carry_over"]:
+        return over
+    return history.carry_after(r["carried"], r["lessons"], required, r["carry_over"], partial=bool(r["late_at"]))
+
+
+def carried_note(r):
+    return f"{r['carried']} carried over from yesterday" if r["carried"] else None
+
+
+def carries_note(r, required, when=" to tomorrow"):
+    """"2 extra carry over to tomorrow", saying so when the extras are more than the cap lets through; None when
+    nothing carries."""
+    if not r["carry_over"] or r["lessons"] is None:
+        return None
+    n = extra_lessons(r, required)
+    if not n:
+        return None
+    capped = ", the most allowed" if r["carried"] + r["lessons"] - required > r["carry_over"]["max"] else ""
+    return f"{n} extra {'carries' if n == 1 else 'carry'} over{when}{capped}"
+
+
+def free_day(r, required):
+    """Whether the carried lessons alone cover today, so the kid is done however many are counted, or if none can be."""
+    return not history.still_needed(0, r["carried"], required)
+
+
 def kid_state(r, required):
+    if free_day(r, required):
+        return "done"
     if r["lessons"] is None:
         return "unknown"
-    return "done" if r["lessons"] >= required else "togo"
+    return "togo" if short_by(r, required) else "done"
 
 
 def ordered(results, required):
@@ -576,7 +621,7 @@ def ordered(results, required):
 
     def key(r):
         state = kid_state(r, required)
-        return rank[state], (r["lessons"] - required if state == "togo" else 0)
+        return rank[state], (-short_by(r, required) if state == "togo" else 0)
 
     return sorted(results, key=key)
 
@@ -592,12 +637,12 @@ def lessons_phrase(n, title):
 
 def remaining(r, required):
     """The lessons a kid still needs. After a late baseline the count is a lower bound, so this is an upper bound."""
-    return f"{'up to ' if r['late_at'] else ''}{lessons_phrase(required - r['lessons'], r['title'])}"
+    return f"{'up to ' if r['late_at'] else ''}{lessons_phrase(short_by(r, required), r['title'])}"
 
 
 def state_word(r, required):
     state = kid_state(r, required)
-    return {"done": "Done", "unknown": "Can’t tell"}.get(state) or f"{required - r['lessons']} to go"
+    return {"done": "Done", "unknown": "Can’t tell"}.get(state) or f"{short_by(r, required)} to go"
 
 
 def unknown_reason(r):
@@ -619,11 +664,17 @@ def caveat(r):
 def verdict(rows, required):
     states = {s: [r for r in rows if kid_state(r, required) == s] for s in ("togo", "unknown", "done")}
     if not states["togo"] and not states["unknown"]:
+        if any(free_day(r, required) and not r["lessons"] for r in rows):
+            return "Everyone is done for today."
         return "Everyone finished today’s lessons."
     parts = [f"{r['name']} {'may still need' if r['late_at'] else 'still needs'} {remaining(r, required)}."
              for r in states["togo"]]
     if not states["togo"] and states["done"]:
-        parts.append(f"{join_names(r['name'] for r in states['done'])} finished today’s lessons.")
+        names = join_names(r["name"] for r in states["done"])
+        if any(free_day(r, required) and not r["lessons"] for r in states["done"]):
+            parts.append(f"{names} {'is' if len(states['done']) == 1 else 'are'} done for today.")
+        else:
+            parts.append(f"{names} finished today’s lessons.")
     for r in states["unknown"]:
         name = r["name"]
         if r["error"] is not None and r["error"].token:
@@ -651,7 +702,7 @@ def subject_line(rows, required, day):
     return f"{prefix}All {len(rows)} done with Duolingo"
 
 
-def detail_rows(r):
+def detail_rows(r, required):
     """(label, value, style) rows for a kid's details; style is "plain", "muted", or "flag" (an amber line)."""
     rows = []
     language_xp = r["xp"].get("language", 0)
@@ -659,6 +710,10 @@ def detail_rows(r):
     if r["lessons"] is not None:
         count = f"{'at least ' if r['late_at'] and r['lessons'] else ''}{r['lessons']} new lesson{'' if r['lessons'] == 1 else 's'}"
         rows.append((r["title"] or "Language", f"{language_xp} XP, {count}", "plain"))
+    if r["carried"]:
+        rows.append(("Carried over", f"{r['carried']} from yesterday", "muted"))
+    if carries_note(r, required):
+        rows.append(("For tomorrow", carries_note(r, required, when=""), "muted"))
     others = [s for s in OTHER_SUBJECTS if r["xp"].get(s)]
     others += sorted(s for s in r["xp"] if s != "language" and s not in OTHER_SUBJECTS and r["xp"][s])
     if others:
@@ -692,7 +747,7 @@ def build_text(rows, required, fixer, headline):
         if caveat(r):
             lines.append(f"  {caveat(r)}")
     for r in rows:
-        details = detail_rows(r)
+        details = detail_rows(r, required)
         if details:
             lines += ["", r["name"].upper()]
             for label, value, style in details:
@@ -706,23 +761,29 @@ def build_text(rows, required, fixer, headline):
 
 
 def track_html(r, required):
-    """The lesson track: a pip per required lesson, filled for each counted one, then +N for extras."""
+    """The lesson track: a pip per required lesson, a ring for each one carried over and then a filled pip for each
+    counted today, and +N for extras (see extra_lessons)."""
     known = r["lessons"] is not None
-    filled = min(r["lessons"], required) if known else 0
+    carried = min(r["carried"], required)
+    filled = min(carried + r["lessons"], required) if known else carried
     pips = []
     for i in range(required):
-        if i < filled:
+        size = 12
+        if i < carried:
+            size, look = 10, f"border:2px solid {PATH_GREEN}"  # the thicker border keeps the pip the same size
+        elif i < filled:
             look = f"background:{PATH_GREEN};border:1px solid {PATH_GREEN}"
         else:
             look = f"border:1px solid {TRACK}"
-        pip = (f'<td width="12" height="12" style="width:12px;height:12px;{look};border-radius:7px;font-family:{FONT};'
-               f'font-size:10px;line-height:12px;text-align:center;color:{SLATE}">{"?" if not known else "&nbsp;"}</td>')
+        mark = "&nbsp;" if known or i < carried else "?"
+        pip = (f'<td width="{size}" height="{size}" style="width:{size}px;height:{size}px;{look};border-radius:7px;'
+               f'font-family:{FONT};font-size:10px;line-height:{size}px;text-align:center;color:{SLATE}">{mark}</td>')
         pips.append(pip)
     cells = '<td width="4" style="width:4px;font-size:0;line-height:0">&nbsp;</td>'.join(pips)
     extra = ""
-    if known and r["lessons"] > required:
+    if known and extra_lessons(r, required):
         extra = td(f"padding-left:6px;font-size:14px;font-weight:600;color:{PATH_GREEN};white-space:nowrap",
-                    f"+{r['lessons'] - required}")
+                    f"+{extra_lessons(r, required)}")
     return ('<table role="presentation" aria-hidden="true" cellpadding="0" cellspacing="0" border="0"><tr>'
             f"{cells}{extra}</tr></table>")
 
@@ -749,10 +810,10 @@ def status_html(rows, required):
             f'style="border-collapse:collapse;border-bottom:1px solid {TRACK}">{"".join(out)}</table>')
 
 
-def details_html(rows):
+def details_html(rows, required):
     out = []
     for r in rows:
-        details = detail_rows(r)
+        details = detail_rows(r, required)
         if not details:
             continue
         out.append("<tr>" + td(f"padding:20px 0 4px 0;font-size:15px;line-height:20px;font-weight:600",
@@ -790,7 +851,7 @@ def fix_html(rows, fixer):
 
 
 def build_html(rows, required, fixer, headline):
-    return page_html(headline, f"{status_html(rows, required)}\n{details_html(rows)}\n{fix_html(rows, fixer)}")
+    return page_html(headline, f"{status_html(rows, required)}\n{details_html(rows, required)}\n{fix_html(rows, fixer)}")
 
 
 def build_email(results, required, day, fixer=None):
@@ -854,52 +915,112 @@ def send_time(cfg):
     return datetime.datetime.strptime(cfg["send_at"], "%H:%M").time()
 
 
-def follow_ups_open(cfg, state, now):
-    """The day's follow-ups ({"date", "kids"}) while they're still being watched: follow_up_until is set, the record
-    is today's, and it isn't that time yet. Otherwise None."""
-    until, follow = cfg.get("follow_up_until"), state.get("follow_up")
-    if until and follow and follow.get("date") == now.date().isoformat() and now.time() < clock(until):
-        return follow
-    return None
+def measure_end(cfg):
+    return clock((cfg.get("measure_hours") or DEFAULT_MEASURE_HOURS)[1])
 
 
-def follow_up(cfg, kid, base, follow, language_rose, svc):
-    """Push once when a kid the email showed short reaches the goal. `follow` is the kid's {"lessons", "pushed"}
-    entry. The lessons are counted again only when the kid's language XP rose. The read that saw the rise is spent,
-    so a count that failed sets "recount" and the next read counts again without a new rise. A push that failed is
-    retried on the next read without another count. Returns whether the entry changed."""
-    if not follow or follow.get("pushed") or base is None:
+def follow_ups_open(cfg, now):
+    """Whether finish pushes can still go out today: follow_up_until is set and it isn't that time yet."""
+    until = cfg.get("follow_up_until")
+    return bool(until) and now.time() < clock(until)
+
+
+def follow_up_entries(state, today):
+    """Today's finish-push entries by kid key, each {"lessons", "pushed"} and, while a count is owed, "recount", with
+    "rose" when it is owed for an XP rise."""
+    follow = state.get("follow_up") or {}
+    return follow.get("kids", {}) if follow.get("date") == today else {}
+
+
+def start_follow_ups(cfg, state, baseline, carried, today):
+    """Give an entry to each kid who has a baseline and something left to do today and has none yet. A new entry owes a
+    count, since the kid may have done lessons before it was made. Returns whether the state changed."""
+    changed = (state.get("follow_up") or {}).get("date") != today
+    if changed:
+        state["follow_up"] = {"date": today, "kids": {}}
+    entries = state["follow_up"]["kids"]
+    for kid in cfg["kids"]:
+        key = kid["key"]
+        if key in entries or key not in baseline["kids"]:
+            continue
+        if history.still_needed(0, carried[key], cfg["required_lessons"]):
+            entries[key], changed = {"lessons": 0, "pushed": False, "recount": True}, True
+    return changed
+
+
+def finish_message(cfg, kid, base, lessons, carried, today, tz):
+    title = clean_title(base["language_title"]) or course_title(kid["language_course"])
+    text = f"{kid['name']} finished: {lessons_phrase(lessons, title)}"
+    if carried:
+        text += f", plus {carried} carried over"
+    carry_over = cfg.get("carry_over")
+    if carry_over and carried + lessons > cfg["required_lessons"]:
+        n = history.carry_after(carried, lessons, cfg["required_lessons"], carry_over, partial=is_late(base, today, tz))
+        if n:
+            text += f". {n} {'carries' if n == 1 else 'carry'} over to tomorrow"
+    return text
+
+
+def follow_up(cfg, kid, base, follow, language_rose, carried, now, svc):
+    """Push once when a kid has done what today needs. `follow` is the kid's entry and `carried` the lessons carried
+    into today; a kid they cover entirely gets no push. The lessons are counted when the entry is owed a count
+    ("recount") and again when the kid's language XP rose. The read that saw a rise is spent, so a count that failed
+    stays owed and the next read counts again without a new rise. Duolingo's lesson count can trail its XP, so each
+    rise is owed one more count on the next read. A push that failed is retried on the next read without
+    another count. Returns whether the entry changed."""
+    required = cfg["required_lessons"]
+    if not follow or follow.get("pushed") or base is None or not history.still_needed(0, carried, required):
         return False
-    required, changed = cfg["required_lessons"], False
-    if follow["lessons"] < required:
-        if not (language_rose or follow.get("recount")):
+    before = dict(follow)
+    if history.still_needed(follow["lessons"], carried, required):
+        rose = language_rose or follow.get("rose")
+        if not (rose or follow.get("recount")):
             return False
         try:
             current = svc.snapshot(kid)
         except KidError as err:
             log.warning(f"{kid['key']}: {err}")
-            changed = not follow.get("recount")
             follow["recount"] = True
-            return changed
+            if rose:
+                follow["rose"] = True
+            return follow != before
         lessons = count_lessons(base, current)[0]
-        changed = lessons != follow["lessons"] or "recount" in follow
         follow.pop("recount", None)
+        follow.pop("rose", None)
         follow["lessons"] = lessons
-        if lessons < required:
-            return changed
-    title = clean_title(base["language_title"]) or course_title(kid["language_course"])
-    follow["pushed"] = bool(svc.push("Duolingo", f"{kid['name']} finished: {lessons_phrase(follow['lessons'], title)}"))
+        if rose:
+            follow["recount"] = True
+        if history.still_needed(lessons, carried, required):
+            return follow != before
+    message = finish_message(cfg, kid, base, follow["lessons"], carried, now.date().isoformat(), now.tzinfo)
+    follow["pushed"] = bool(svc.push("Duolingo", message))
     if follow["pushed"]:
-        log.info(f"pushed: {kid['name']} reached {follow['lessons']} lessons")
-    return changed or follow["pushed"]
+        follow.pop("recount", None)
+        follow.pop("rose", None)
+        log.info(f"pushed: {message}")
+    return follow != before
 
 
-def measure_step(cfg, state, baseline, now, svc, *, read, fresh):
-    """Keep each kid's minutes split going, and watch for follow-ups. Returns whether the state changed.
+def push_sign_in(state, kid, today, svc):
+    """Tell the parents, once a day per kid, that a sign-in needs redoing. It is recorded only when the push went, so a
+    failed one is tried again on the next read. Returns whether the state changed."""
+    if (state.get("signin_pushed") or {}).get(kid["key"]) == today:
+        return False
+    if not svc.push("Duolingo", f"{kid['name']}’s Duolingo sign-in expired, so lessons can’t be counted. The steps to "
+                                "fix it are on the dashboard."):
+        return False
+    state.setdefault("signin_pushed", {})[kid["key"]] = today
+    log.info(f"pushed: {kid['name']}'s sign-in expired")
+    return True
+
+
+def measure_step(cfg, state, baseline, now, svc, history_path, *, read, fresh):
+    """Keep each kid's minutes split going, and send the pushes. Returns whether the state changed.
 
     Always: a kid with a baseline but no running split gets one (a late baseline reads the day's seconds so far).
     When `read`: each kid not in `fresh` (snapshotted this run) has their courses read, and when their XP rose, or a
-    reading is waiting to settle, the day's time is read and shared out."""
+    reading is waiting to settle, the day's time is read and shared out. A read that finds the sign-in expired pushes,
+    for a kid with no baseline too."""
     tz, today = now.tzinfo, now.date().isoformat()
     measure, changed = baseline.setdefault("measure", {}), False
     for kid in cfg["kids"]:
@@ -915,11 +1036,23 @@ def measure_step(cfg, state, baseline, now, svc, *, read, fresh):
         measure[key], changed = new_measure(base, today, tz, seconds), True
     if not read:
         return changed
-    follows = follow_ups_open(cfg, state, now)
+    carried, entries = {}, {}
+    if follow_ups_open(cfg, now):
+        carried = history.carried_by_kid(history_path, cfg, now.date())
+        changed = start_follow_ups(cfg, state, baseline, carried, today) or changed
+        entries = follow_up_entries(state, today)
     for kid in cfg["kids"]:
         key = kid["key"]
         m = measure.get(key)
-        if m is None or key in fresh:
+        if key in fresh:
+            continue
+        if m is None:  # no baseline, so nothing to measure; the read only looks for an expired sign-in
+            if (state.get("signin_pushed") or {}).get(key) != today:
+                try:
+                    svc.courses(kid)
+                except KidError as err:
+                    if err.token:
+                        changed = push_sign_in(state, kid, today, svc) or changed
             continue
         try:
             courses = svc.courses(kid)
@@ -927,6 +1060,8 @@ def measure_step(cfg, state, baseline, now, svc, *, read, fresh):
             if not m.get("failing"):
                 log.warning(f"{key}: {err}")
                 m["failing"], changed = True, True
+            if err.token:
+                changed = push_sign_in(state, kid, today, svc) or changed
             continue
         if m.pop("failing", None):
             changed = True
@@ -938,8 +1073,9 @@ def measure_step(cfg, state, baseline, now, svc, *, read, fresh):
                 log.warning(f"{key}: {err}")
                 continue
             changed = True
-        if follows:
-            changed = follow_up(cfg, kid, baseline["kids"].get(key), follows["kids"].get(key), language_rose, svc) or changed
+        if key in entries:
+            changed = follow_up(cfg, kid, baseline["kids"].get(key), entries[key], language_rose, carried[key], now,
+                                svc) or changed
     return changed
 
 
@@ -950,12 +1086,14 @@ def tick(cfg, paths, now, svc, *, force=False, dry_run=False):
     today = now.date().isoformat()
     state = jsonfile.load(state_path, {})
     baseline = state.get("baseline")
-    due = force or dry_run or (now.time() >= send_time(cfg) and state.get("sent") != today
+    emails = bool(cfg.get("send_at"))
+    due = force or dry_run or (emails and now.time() >= send_time(cfg) and state.get("sent") != today
                                and state.get("mail_failed") != today)
     rollover = not baseline or baseline.get("date") != today
     missing = [] if rollover else [k for k in cfg["kids"] if k["key"] not in baseline["kids"]]
     last_try = state.get("retried")
-    retry = bool(missing) and state.get("sent") != today and (
+    waiting = state.get("sent") != today if emails else now.time() < measure_end(cfg)
+    retry = bool(missing) and waiting and (
         not last_try or now - datetime.datetime.fromisoformat(last_try) >= RETRY_EVERY)
     reading = not dry_run and in_measure_hours(cfg, now)
     if not (rollover or retry or due or reading):
@@ -998,26 +1136,30 @@ def tick(cfg, paths, now, svc, *, force=False, dry_run=False):
         state["retried"] = now.isoformat()
         save()
         log.info(f"took {len(snaps)} of {len(missing)} missing baselines")
-    if not dry_run and measure_step(cfg, state, baseline, now, svc, read=reading and not due, fresh=fresh):
+    read = reading and not due
+    if not dry_run and measure_step(cfg, state, baseline, now, svc, history_path, read=read, fresh=fresh):
         save()
     if not due:
         return None
-    return send_digest(cfg, state, baseline, now, svc, force=force, dry_run=dry_run, save=save)
+    return send_digest(cfg, state, baseline, now, svc, history_path, force=force, dry_run=dry_run, save=save)
 
 
-def send_digest(cfg, state, baseline, now, svc, *, force, dry_run, save):
+def send_digest(cfg, state, baseline, now, svc, history_path, *, force, dry_run, save):
     tz, today = now.tzinfo, now.date().isoformat()
     required = cfg["required_lessons"]
+    carried = history.carried_by_kid(history_path, cfg, now.date())
+    entries = follow_up_entries(state, today)
     measure = baseline.setdefault("measure", {})
     results, filled = [], False
     for kid in cfg["kids"]:
         key = kid["key"]
+        carry = {"carried": carried[key], "carry_over": cfg.get("carry_over")}
         try:
             current = dict(svc.snapshot(kid), at=now.isoformat())
             summary = svc.day_summary(kid, today)
         except KidError as err:
             log.warning(f"{key}: {err}")
-            result = kid_result(kid, None, None, None, tz, today)
+            result = kid_result(kid, None, None, None, tz, today, **carry)
             result["error"] = err
             results.append(result)
             continue
@@ -1029,19 +1171,17 @@ def send_digest(cfg, state, baseline, now, svc, *, force, dry_run, save):
             m = measure.get(key)
             if m is None:  # a dry run over a baseline from before the split existed
                 m = measure[key] = new_measure(base, today, tz)
+            # Advancing the split uses up the XP rise the next read would have counted on, so that count stays owed.
+            if key in entries and not entries[key]["pushed"] and kid["language_course"] in xp_rises(m, current["courses"]):
+                entries[key].update(recount=True, rose=True)
             advance(m, current["courses"], summary["seconds"])
-        results.append(kid_result(kid, base, current, summary, tz, today, measured=m))
+        results.append(kid_result(kid, base, current, summary, tz, today, measured=m, **carry))
     if filled:
         save()
     subject, text, html_body = build_email(results, required, now.date(), cfg.get("fixer"))
     if dry_run:
         print(f"Subject: {subject}\nTo: {', '.join(cfg['to'])}\n\n{text}")
         return text
-
-    def mark_sent():
-        state["sent"] = today
-        state["follow_up"] = {"date": today, "kids": {r["key"]: {"lessons": r["lessons"], "pushed": False}
-                                                       for r in results if kid_state(r, required) == "togo"}}
 
     try:
         svc.send(subject, text, html_body)
@@ -1052,12 +1192,12 @@ def send_digest(cfg, state, baseline, now, svc, *, force, dry_run, save):
         raise
     except MailAttempted as err:
         if not force:
-            mark_sent()  # it may have gone out; a second copy is worse than a missed one
+            state["sent"] = today  # it may have gone out; a second copy is worse than a missed one
             save()
         log.error(f"sendmail failed and may or may not have delivered: {err}")
         raise
     if not force:
-        mark_sent()
+        state["sent"] = today
         save()
     log.info(f"sent: {subject}")
     return text
@@ -1071,27 +1211,35 @@ def level_line(m):
     return f"{label}: {', '.join(bits)}"
 
 
-def lessons_report(cfg, state, now, svc):
-    """Print the lessons counted so far today for each kid, level by level. Saves nothing. Returns the exit code."""
+def lessons_report(cfg, state, now, svc, history_path=HISTORY):
+    """Print the lessons counted so far today for each kid, level by level, and any carried into today. Saves nothing.
+    Returns the exit code."""
     tz, today = now.tzinfo, now.date().isoformat()
     baseline = state.get("baseline")
     if not baseline or baseline.get("date") != today:
         print("No baseline for today yet; the job takes one after midnight.")
         return 1
+    carried = history.carried_by_kid(history_path, cfg, now.date())
     for kid in cfg["kids"]:
         name, base = kid["name"], baseline["kids"].get(kid["key"])
-        if base is None:
-            print(f"{name}: no baseline today, so nothing to count")
-            continue
-        try:
-            current = svc.snapshot(kid)
-        except KidError as err:
-            print(f"{name}: couldn't reach Duolingo ({err})")
+        brought = f"  {carried[kid['key']]} carried over from yesterday" if carried[kid["key"]] else None
+        current, problem = None, "no baseline today, so nothing to count"
+        if base is not None:
+            try:
+                current = svc.snapshot(kid)
+            except KidError as err:
+                problem = f"couldn't reach Duolingo ({err})"
+        if current is None:
+            print(f"{name}: {problem}")
+            if brought:
+                print(brought)
             continue
         count, moved = count_lessons(base, current)
         title = clean_title(current["language_title"]) or course_title(kid["language_course"])
         since = clock12(datetime.datetime.fromisoformat(base["at"]).astimezone(tz))
         print(f"{name}, {title}: {count} new lesson{'' if count == 1 else 's'} since {since}")
+        if brought:
+            print(brought)
         if moved is None:
             print("  This baseline came from before levels were saved, so only the total is known.")
         for m in moved or []:
@@ -1101,6 +1249,22 @@ def lessons_report(cfg, state, now, svc):
 
 def load_config():
     cfg = load_kids_config()
+    if cfg.get("send_at") is not None:
+        try:
+            clock(cfg["send_at"])
+        except (TypeError, ValueError):
+            sys.exit(f"{CONFIG}: send_at must be an HH:MM time like \"13:55\", or left out for no daily email")
+    carry = cfg.get("carry_over")
+    if carry is not None:
+        cap = carry.get("max") if isinstance(carry, dict) else None
+        if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
+            sys.exit(f"{CONFIG}: the 'carry_over' block needs a max of 1 or more, like {{\"max\": 4, \"since\": "
+                     "\"2026-12-21\"}")
+        try:
+            history.since(carry)
+        except (KeyError, TypeError, ValueError):
+            sys.exit(f"{CONFIG}: the 'carry_over' block needs a since date like \"2026-12-21\", the first day whose "
+                     "extra lessons count")
     hours = cfg.get("measure_hours")
     if hours is not None:
         try:
@@ -1116,7 +1280,7 @@ def load_config():
         except (TypeError, ValueError):
             sys.exit(f"{CONFIG}: follow_up_until must be an HH:MM time like \"21:00\"")
         end = (cfg.get("measure_hours") or DEFAULT_MEASURE_HOURS)[1]
-        if clock(until) > clock(end):  # the follow-up only runs on the measuring reads
+        if clock(until) > clock(end):  # the finish push only goes on the measuring reads
             sys.exit(f"{CONFIG}: follow_up_until ({until}) is later than the end of measure_hours ({end}), "
                      "so the last of it would never run")
     weekly = cfg.get("weekly")

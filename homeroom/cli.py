@@ -8,8 +8,9 @@ def parser():
     top = argparse.ArgumentParser(prog="homeroom", description="Email the kids' daily and weekly Duolingo emails and the weekly Xbox summary, and serve the family dashboard.")
     commands = top.add_subparsers(dest="job", required=True, metavar="{duolingo,xbox,dashboard}")
 
-    duolingo = commands.add_parser("duolingo", help="the daily and weekly Duolingo emails",
-                                   description="Email the daily Duolingo progress check for each kid, and a weekly summary.")
+    duolingo = commands.add_parser("duolingo", help="the Duolingo check: pushes and the daily and weekly emails",
+                                   description="Count each kid's Duolingo lessons, push when they finish, and email the "
+                                               "daily check and a weekly summary.")
     duolingo.add_argument("command", nargs="?", choices=("week", "lessons"),
                           help="week: preview or send the weekly email (needs --dry-run or --now); "
                                "lessons: list today's counted lessons per kid; none: the job run")

@@ -1,5 +1,5 @@
-"""Tests for homeroom.duolingo: the progress score, the run decision, a kid's token failing, and the email (its
-states, ordering, subject, and plain-text and HTML parts). Synthetic data only, and nothing touches the network or
+"""Tests for homeroom.duolingo: the progress score, the run decision, a kid's token failing, the finish and sign-in
+pushes, carry-over in a run, and the email (its states, ordering, subject, and plain-text and HTML parts). Synthetic data only, and nothing touches the network or
 the Keychain.
 
     python -m unittest discover -s tests -p 'test_duolingo.py' -v
@@ -391,9 +391,11 @@ class TickTest(unittest.TestCase):
 DAY = datetime.date(2026, 12, 17)  # a Thursday
 
 
-def result(name, lessons=None, title="Spanish", xp=None, late_at=None, error=None, minutes=20, streak=3):
+def result(name, lessons=None, title="Spanish", xp=None, late_at=None, error=None, minutes=20, streak=3, carried=0,
+           carry_over=None):
     return {"name": name, "key": name.lower(), "error": error, "lessons": lessons, "xp": xp or {}, "minutes": minutes,
-            "streak": streak, "title": title, "late_at": late_at, "extra_rows": []}
+            "streak": streak, "title": title, "late_at": late_at, "extra_rows": [], "carried": carried,
+            "carry_over": carry_over}
 
 
 def email_for(results, required=4, fixer=None):
@@ -563,6 +565,44 @@ class EmailTest(unittest.TestCase):
         self.assertEqual((extra.count(f"background:{kd.PATH_GREEN}"), extra.count(">+3<")), (4, 1))
         unknown = track(result("A", None))
         self.assertEqual((unknown.count(">?<"), unknown.count(f"background:{kd.PATH_GREEN}")), (4, 0))
+
+    def test_carried_lessons_count_toward_the_goal_everywhere_the_email_states_it(self):
+        carry = {"max": 4, "since": "2026-12-14"}
+        rows = [result("Ann", 2, carried=2, carry_over=carry), result("Ben", 0, carried=4, carry_over=carry),
+                result("Cy", 1, carried=1, carry_over=carry), result("Dee", 9, carry_over=carry)]
+        subject, text, html_ = email_for(rows)
+        self.assertEqual(subject, "Thu: Nudge Cy, 2 Spanish lessons left")
+        self.assertEqual(text.splitlines()[0], "Cy still needs 2 Spanish lessons.")
+        for line in ("Ann, Spanish: Done", "Ben, Spanish: Done", "Cy, Spanish: 2 to go", "  Carried over: 2 from yesterday",
+                     "  For tomorrow: 4 extra carry over, the most allowed"):
+            self.assertIn(line, status_lines(text) + text.splitlines())
+        self.assertIn("  Spanish: 0 XP, 1 new lesson\n  Carried over: 1 from yesterday\n", text)  # the count stays real
+        self.assertIn(">+4<", html_)  # only what carries, not the 5 past the goal
+        self.assertNotIn(">+5<", html_)
+
+    def test_a_carry_that_covers_the_day_is_done_whether_or_not_the_lessons_can_be_counted(self):
+        free = [result("Ann", carried=4, error=kd.KidError("x", token=True)),
+                result("Ben", carried=4, error=kd.KidError("down")), result("Cy", carried=4)]
+        subject, text, html_ = email_for(free + [result("Dee", 2)])
+        self.assertEqual(subject, "Thu: Nudge Dee, 2 Spanish lessons left")
+        self.assertEqual(text.splitlines()[0], "Dee still needs 2 Spanish lessons.")
+        for name in ("Ann", "Ben", "Cy"):
+            self.assertIn(f"{name}, Spanish: Done", status_lines(text))
+        self.assertIn("duolingo-token-ann", text + html_)  # the sign-in still needs redoing
+        subject, text, _ = email_for(free + [result("Dee", 5)])
+        self.assertEqual((subject, text.splitlines()[0]), ("Thu: All 4 done with Duolingo", "Everyone is done for today."))
+        worked = email_for([result("Ann", 2, carried=4), result("Ben", 5)])
+        self.assertEqual(worked[1].splitlines()[0], "Everyone finished today’s lessons.")
+        mixed = email_for([result("Ann", 0, carried=4), result("Ben", 5), result("Cy", error=kd.KidError("down"))])
+        self.assertTrue(mixed[1].startswith("Ann and Ben are done for today. Couldn’t reach Duolingo for Cy"))
+
+    def test_the_track_rings_the_carried_pips_apart_from_the_filled_ones(self):
+        carry = {"max": 4, "since": "2026-12-14"}
+        ring, fill = f"border:2px solid {kd.PATH_GREEN}", f"background:{kd.PATH_GREEN}"
+        mid = kd.track_html(result("A", 1, carried=2, carry_over=carry), 4)
+        self.assertEqual((mid.count("border-radius:7px"), mid.count(ring), mid.count(fill)), (4, 2, 1))
+        unknown = kd.track_html(result("A", None, carried=1, carry_over=carry), 4)
+        self.assertEqual((unknown.count(ring), unknown.count(">?<")), (1, 3))
 
     def test_the_token_command_reads_the_clipboard_on_a_mac_and_uses_lookouts_store_elsewhere(self):
         with mock.patch.object(kd.sys, "platform", "darwin"):
@@ -893,94 +933,273 @@ class MinutesLineEmailTest(unittest.TestCase):
         self.assertEqual(self.line(1200, {}), ["  On Duolingo: 20 min"])
 
 
-class FollowUpTest(unittest.TestCase):
-    CONFIG = dict(CFG, follow_up_until="21:00")
+PUSHES = dict(CFG, follow_up_until="21:00")
+NO_EMAIL = {k: v for k, v in PUSHES.items() if k != "send_at"}
+QUIET = {k: v for k, v in CFG.items() if k != "send_at"}  # no email and no finish pushes
+CARRY = {"max": 4, "since": "2026-12-17"}
+SIGN_IN = ("Duolingo", "Cy’s Duolingo sign-in expired, so lessons can’t be counted. The steps to fix it are on the "
+                       "dashboard.")
+
+
+class DayCase(unittest.TestCase):
+    """A Dec 18 with a baseline for every kid at score 100. No email unless a test's config asks for one."""
+    CONFIG = NO_EMAIL
 
     def setUp(self):
         self.dir = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.dir)
         self.paths = (self.dir / "state.json", self.dir / "history.jsonl")
-        kd.tick(self.CONFIG, self.paths, at(0, 5), everyone(100))
-        self.svc = FakeServices({})
+        self.svc = everyone(100)
+        kd.tick(self.CONFIG, self.paths, at(0, 5), self.svc)
+        self.svc.fetches = 0
 
     def state(self):
         return json.loads(self.paths[0].read_text())
 
-    def run_tick(self, now, ann=None, ben=None, cy=None, **kw):
-        """A run where each kid is at a (score, xp) or still at the baseline."""
-        self.svc.snaps = {key: snap(score, xp=xp) for key, (score, xp) in
-                          (("ann", ann or (100, None)), ("ben", ben or (100, None)), ("cy", cy or (100, None)))}
-        return kd.tick(self.CONFIG, self.paths, now, self.svc, **kw)
+    def entries(self):
+        return self.state()["follow_up"]["kids"]
 
-    def lessons(self, now, ben_score, ben_xp):
-        self.run_tick(now, ann=(104, {"LANG": 1100}), ben=(ben_score, ben_xp), cy=(100, None))
+    def run_tick(self, now, ann=None, ben=None, cy=None, cfg=None, **kw):
+        """A run where each kid is at a (score, xp), fails with an error, or is still at the baseline."""
+        self.svc.snaps = {key: value if isinstance(value, Exception) else snap(value[0], xp=value[1])
+                          for key, value in (("ann", ann or (100, None)), ("ben", ben or (100, None)),
+                                             ("cy", cy or (100, None)))}
+        return kd.tick(cfg or self.CONFIG, self.paths, now, self.svc, **kw)
 
-    def test_a_kid_the_email_showed_short_is_pushed_once_when_they_finish(self):
-        self.run_tick(at(10, 0), ann=(104, {"LANG": 1100}))
-        self.assertEqual((self.svc.pushes, self.svc.fetches), ([], 0))  # nothing was sent yet, so nobody is watched
-        self.run_tick(at(13, 55), ann=(104, {"LANG": 1100}), ben=(101, {"LANG": 1010}))
-        self.assertEqual(self.state()["follow_up"], {"date": "2026-12-18", "kids": {
-            "ben": {"lessons": 1, "pushed": False}, "cy": {"lessons": 0, "pushed": False}}})
-        fetches = self.svc.fetches
-        self.lessons(at(14, 30), 103, {"LANG": 1060})
-        self.assertEqual((self.svc.fetches - fetches, self.svc.pushes), (1, []))  # counted again, still short
-        self.lessons(at(15, 0), 103, {"LANG": 1060, "CHESS": 230})
-        self.assertEqual(self.svc.fetches - fetches, 1)  # chess alone doesn't prompt a recount
-        self.lessons(at(15, 30), 106, {"LANG": 1100, "CHESS": 230})
-        self.assertEqual((self.svc.fetches - fetches, self.svc.pushes), (2, [("Duolingo", "Ben finished: 6 Spanish lessons")]))
-        self.lessons(at(16, 0), 107, {"LANG": 1140, "CHESS": 230})
-        self.assertEqual((self.svc.fetches - fetches, len(self.svc.pushes)), (2, 1))
-        self.assertEqual(self.state()["follow_up"]["kids"]["ben"], {"lessons": 6, "pushed": True})
-        self.run_tick(at(21, 5), ann=(104, {"LANG": 1100}), cy=(104, {"LANG": 1100}))
-        self.assertEqual((self.svc.fetches - fetches, len(self.svc.pushes)), (2, 1))  # past follow_up_until
+    def yesterday(self, **lessons):
+        self.paths[1].write_text("".join(
+            json.dumps({"date": "2026-12-17", "kid": kid, "new_lessons": n, "partial": False}) + "\n"
+            for kid, n in lessons.items()))
+
+
+class FollowUpTest(DayCase):
+    def test_without_any_email_a_kid_is_counted_on_each_language_rise_and_pushed_once_when_done(self):
+        def ben(now, score, xp):
+            self.run_tick(now, ben=(score, xp))
+
+        ben(at(8, 0), 100, None)
+        self.assertEqual(self.svc.fetches, 3)  # each kid once, as the day's entries are made
+        ben(at(8, 5), 100, None)
+        self.assertEqual(self.svc.fetches, 3)
+        ben(at(14, 30), 103, {"LANG": 1060})
+        self.assertEqual((self.svc.fetches, self.svc.pushes), (4, []))  # counted again, still short
+        ben(at(14, 35), 103, {"LANG": 1060})
+        self.assertEqual(self.svc.fetches, 5)  # once more, in case the lessons trail the XP
+        ben(at(15, 0), 103, {"LANG": 1060, "CHESS": 230})
+        self.assertEqual(self.svc.fetches, 5)  # chess alone doesn't prompt a recount
+        ben(at(15, 30), 106, {"LANG": 1100, "CHESS": 230})
+        self.assertEqual((self.svc.fetches, self.svc.pushes), (6, [("Duolingo", "Ben finished: 6 Spanish lessons")]))
+        ben(at(16, 0), 107, {"LANG": 1140, "CHESS": 230})
+        self.assertEqual((self.svc.fetches, len(self.svc.pushes)), (6, 1))
+        self.assertEqual(self.entries()["ben"], {"lessons": 6, "pushed": True})
+        self.run_tick(at(21, 5), ann=(104, {"LANG": 1100}), ben=(107, {"LANG": 1140, "CHESS": 230}))
+        self.assertEqual((self.svc.fetches, len(self.svc.pushes)), (6, 1))  # past follow_up_until
+        self.assertEqual(self.svc.sent, [])
+
+    def test_a_kid_already_done_on_the_days_first_watched_run_is_pushed_without_a_new_rise(self):
+        self.run_tick(at(10, 0), ann=(104, {"LANG": 1100}), cfg=QUIET)  # pushes not on yet: the split takes the rise
+        self.assertNotIn("follow_up", self.state())
+        self.run_tick(at(12, 0), ann=(104, {"LANG": 1100}))
+        self.run_tick(at(12, 5), ann=(104, {"LANG": 1100}))
+        self.assertEqual(self.svc.pushes, [("Duolingo", "Ann finished: 4 Spanish lessons")])
+
+    def test_entries_the_email_made_before_an_upgrade_never_push_twice(self):
+        state = self.state()
+        state["follow_up"] = {"date": "2026-12-18", "kids": {"ann": {"lessons": 1, "pushed": True},
+                                                             "ben": {"lessons": 1, "pushed": False}}}
+        self.paths[0].write_text(json.dumps(state))
+        self.run_tick(at(15, 0), ann=(104, {"LANG": 1100}), ben=(101, None), cy=(104, {"LANG": 1100}))
+        self.assertEqual([m for _, m in self.svc.pushes], ["Cy finished: 4 Spanish lessons"])  # cy had no entry
+        self.run_tick(at(15, 5), ann=(104, {"LANG": 1100}), ben=(104, {"LANG": 1100}), cy=(104, {"LANG": 1100}))
+        self.assertEqual([m for _, m in self.svc.pushes][1:], ["Ben finished: 4 Spanish lessons"])
+
+    def test_a_rise_on_the_run_that_sends_the_email_is_counted_on_the_next_read(self):
+        self.run_tick(at(10, 0), cfg=PUSHES)
+        self.run_tick(at(13, 55), ann=(104, {"LANG": 1100}), cfg=PUSHES)  # the send takes the reading that saw the rise
+        self.assertIn("Ann, Spanish: Done", self.svc.sent[0][1])
+        self.assertEqual(self.svc.pushes, [])
+        self.run_tick(at(14, 0), ann=(104, {"LANG": 1100}), cfg=PUSHES)
+        self.assertEqual(self.svc.pushes, [("Duolingo", "Ann finished: 4 Spanish lessons")])
+
+    def test_a_count_that_trails_the_xp_is_looked_at_once_more_on_the_next_read(self):
+        self.run_tick(at(10, 0))
+        self.run_tick(at(15, 0), ben=(100, {"LANG": 1020}))  # the XP is in, the lessons aren't yet
+        self.assertEqual(self.svc.pushes, [])
+        self.run_tick(at(15, 5), ben=(104, {"LANG": 1020}))  # no new XP
+        self.assertEqual(self.svc.pushes, [("Duolingo", "Ben finished: 4 Spanish lessons")])
+
+    def test_counts_one_lesson_behind_the_xp_all_day_still_reach_the_push(self):
+        self.run_tick(at(10, 0))
+        for i in range(4):
+            self.run_tick(at(15, 5 * i), ben=(100 + i, {"LANG": 1020 + 20 * i}))
+        self.assertEqual(self.svc.pushes, [])
+        self.run_tick(at(15, 20), ben=(104, {"LANG": 1080}))  # no new XP
+        self.assertEqual(self.svc.pushes, [("Duolingo", "Ben finished: 4 Spanish lessons")])
+
+    def test_a_rise_that_moves_no_lesson_costs_one_extra_count_and_no_more(self):
+        self.run_tick(at(10, 0))
+        counts = []
+        for minute, xp in ((0, 1020), (5, 1020), (10, 1020), (15, 1020), (20, 1040), (25, 1040), (30, 1040)):
+            self.run_tick(at(15, minute), ben=(100, {"LANG": xp}))
+            counts.append(self.svc.fetches - 3)
+        self.assertEqual(counts, [1, 2, 2, 2, 3, 4, 4])
+
+    def test_a_trailing_count_after_the_email_run_took_the_rise_is_looked_at_once_more_too(self):
+        self.run_tick(at(10, 0), cfg=PUSHES)
+        self.run_tick(at(13, 55), ben=(100, {"LANG": 1020}), cfg=PUSHES)
+        self.run_tick(at(14, 0), ben=(100, {"LANG": 1020}), cfg=PUSHES)
+        self.run_tick(at(14, 5), ben=(104, {"LANG": 1020}), cfg=PUSHES)
+        self.assertEqual(self.svc.pushes, [("Duolingo", "Ben finished: 4 Spanish lessons")])
 
     def test_a_push_that_failed_is_retried_on_the_next_run_without_counting_again(self):
-        self.run_tick(at(13, 55), ann=(104, {"LANG": 1100}), ben=(101, {"LANG": 1010}))
+        self.run_tick(at(10, 0))
         self.svc.push_ok = False
-        self.lessons(at(15, 30), 105, {"LANG": 1100})
+        self.run_tick(at(15, 30), ben=(105, {"LANG": 1100}))
         fetches = self.svc.fetches
         self.assertEqual(len(self.svc.pushes), 1)
-        self.assertFalse(self.state()["follow_up"]["kids"]["ben"]["pushed"])
+        self.assertFalse(self.entries()["ben"]["pushed"])
         self.svc.push_ok = True
-        self.lessons(at(15, 35), 105, {"LANG": 1100})
-        self.lessons(at(15, 40), 105, {"LANG": 1100})
+        self.run_tick(at(15, 35), ben=(105, {"LANG": 1100}))
+        self.run_tick(at(15, 40), ben=(105, {"LANG": 1100}))
         self.assertEqual((len(self.svc.pushes), self.svc.fetches), (2, fetches))
-        self.assertTrue(self.state()["follow_up"]["kids"]["ben"]["pushed"])
+        self.assertTrue(self.entries()["ben"]["pushed"])
 
     def test_a_count_that_failed_is_tried_again_on_the_next_read_without_a_new_rise(self):
-        self.run_tick(at(13, 55), ann=(104, {"LANG": 1100}), ben=(101, {"LANG": 1010}))
+        self.run_tick(at(10, 0))
         self.svc.fail_snapshots = {"ben"}
         with self.assertLogs("lookout.homeroom.duolingo", "WARNING"):
-            self.lessons(at(15, 0), 105, {"LANG": 1100})  # the goal is reached, but the recount fails
+            self.run_tick(at(15, 0), ben=(105, {"LANG": 1100}))  # the goal is reached, but the recount fails
         self.assertEqual(self.svc.pushes, [])
-        self.assertTrue(self.state()["follow_up"]["kids"]["ben"]["recount"])
+        self.assertTrue(self.entries()["ben"]["recount"])
         self.svc.fail_snapshots = set()
-        self.lessons(at(15, 5), 105, {"LANG": 1100})  # no new XP: the spent rise is remembered
+        self.run_tick(at(15, 5), ben=(105, {"LANG": 1100}))  # no new XP: the spent rise is remembered
         self.assertEqual(self.svc.pushes, [("Duolingo", "Ben finished: 5 Spanish lessons")])
-        self.assertEqual(self.state()["follow_up"]["kids"]["ben"], {"lessons": 5, "pushed": True})
+        self.assertEqual(self.entries()["ben"], {"lessons": 5, "pushed": True})
         fetches = self.svc.fetches
-        self.lessons(at(15, 10), 105, {"LANG": 1100})
+        self.run_tick(at(15, 10), ben=(105, {"LANG": 1100}))
         self.assertEqual((len(self.svc.pushes), self.svc.fetches), (1, fetches))
 
-    def test_a_forced_or_rejected_send_records_no_follow_up(self):
-        self.run_tick(at(9, 30), ann=(101, None), ben=(101, None), force=True)
-        self.assertNotIn("follow_up", self.state())
-        self.svc.send = mock.Mock(side_effect=kd.MailRejected("Gmail refused the login"))
-        with self.assertRaises(kd.MailRejected):
-            self.run_tick(at(13, 55), ann=(101, None))
-        self.assertNotIn("follow_up", self.state())  # the send came first, and it didn't happen
-
-    def test_a_send_that_may_have_gone_out_still_starts_the_follow_up(self):
-        self.svc.send = mock.Mock(side_effect=kd.MailAttempted("SMTPServerDisconnected"))
-        with self.assertRaises(kd.MailAttempted), self.assertLogs("lookout.homeroom.duolingo", "ERROR"):
-            self.run_tick(at(13, 55), ann=(104, None))
-        self.assertEqual(sorted(self.state()["follow_up"]["kids"]), ["ben", "cy"])
-
     def test_without_follow_up_until_nobody_is_pushed(self):
-        kd.tick(CFG, self.paths, at(13, 55), FakeServices({k: snap(101) for k in ("ann", "ben", "cy")}))
-        svc = FakeServices({"ann": snap(101), "ben": snap(110, xp={"LANG": 1100}), "cy": snap(101)})
-        kd.tick(CFG, self.paths, at(15, 0), svc)
-        self.assertEqual((svc.pushes, svc.fetches), ([], 0))
+        self.run_tick(at(15, 0), ann=(110, {"LANG": 1100}), cfg=QUIET)
+        self.assertEqual((self.svc.pushes, self.svc.fetches), ([], 0))
+
+
+class CarryOverRunTest(DayCase):
+    CONFIG = dict(NO_EMAIL, carry_over=CARRY)
+
+    def test_a_free_day_gets_no_entry_and_no_push(self):
+        self.yesterday(ben=8)
+        self.run_tick(at(10, 0))
+        self.assertEqual(sorted(self.entries()), ["ann", "cy"])
+        self.run_tick(at(11, 0), ben=(105, {"LANG": 1100}))
+        self.assertEqual((self.svc.pushes, self.svc.fetches), ([], 2))
+
+    def test_a_free_day_kid_with_an_expired_sign_in_still_gets_that_push(self):
+        self.yesterday(cy=8)
+        with self.assertLogs("lookout.homeroom.duolingo", "WARNING"):
+            self.run_tick(at(7, 0), cy=token_error())
+        self.assertEqual(self.svc.pushes, [SIGN_IN])
+
+    def test_an_unpushed_entry_from_before_the_upgrade_stays_quiet_when_the_day_turns_out_free(self):
+        self.yesterday(ben=8)
+        state = self.state()
+        state["follow_up"] = {"date": "2026-12-18", "kids": {"ben": {"lessons": 0, "pushed": False}}}
+        self.paths[0].write_text(json.dumps(state))
+        self.run_tick(at(15, 0), ben=(105, {"LANG": 1100}))
+        self.assertEqual(self.svc.pushes, [])
+
+    def test_the_push_says_what_was_carried_in_and_what_carries_on(self):
+        self.yesterday(ann=6, ben=5)
+        self.run_tick(at(10, 0), ann=(102, {"LANG": 1100}), ben=(105, {"LANG": 1100}), cy=(105, {"LANG": 1100}))
+        self.assertEqual([m for _, m in self.svc.pushes], [
+            "Ann finished: 2 Spanish lessons, plus 2 carried over",
+            "Ben finished: 5 Spanish lessons, plus 1 carried over. 2 carry over to tomorrow",
+            "Cy finished: 5 Spanish lessons. 1 carries over to tomorrow"])
+
+    def test_a_days_extras_are_carried_once_the_rollover_has_written_its_row(self):
+        self.run_tick(at(0, 4, day=19), ann=(107, {"LANG": 1200}))  # Friday: 7 lessons
+        self.run_tick(at(9, 0, day=19), ann=(108, {"LANG": 1220}))
+        self.assertEqual(self.svc.pushes, [("Duolingo", "Ann finished: 1 Spanish lesson, plus 3 carried over")])
+
+    def test_the_email_and_the_lessons_report_count_what_was_carried_in(self):
+        self.yesterday(ann=6, cy=8)
+        self.run_tick(at(13, 55), ann=(102, None), ben=(101, None), cfg=dict(self.CONFIG, send_at="13:55"))
+        subject, text = self.svc.sent[0]
+        self.assertEqual(subject, "Fri: Nudge Ben, 3 Spanish lessons left")
+        self.assertIn("Ann, Spanish: Done", text)
+        self.assertIn("Cy, Spanish: Done", text)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kd.lessons_report(self.CONFIG, self.state(), at(14, 0), self.svc, self.paths[1])
+        self.assertIn("Ann, Spanish: 2 new lessons since 12:05 AM\n  2 carried over from yesterday\n", out.getvalue())
+        state = self.state()
+        del state["baseline"]["kids"]["cy"]
+        with contextlib.redirect_stdout(out):
+            kd.lessons_report(self.CONFIG, state, at(14, 0), self.svc, self.paths[1])
+        self.assertIn("Cy: no baseline today, so nothing to count\n  4 carried over from yesterday\n", out.getvalue())
+
+
+class SignInPushTest(DayCase):
+    CONFIG = QUIET  # no follow_up_until: this push doesn't wait for it
+
+    def run_quietly(self, now, **kids):
+        with self.assertLogs("lookout.homeroom.duolingo", "WARNING"):
+            self.run_tick(now, **kids)
+
+    def test_an_expired_sign_in_pushes_once_a_day_and_only_in_measure_hours(self):
+        self.run_tick(at(6, 0), cy=token_error())
+        self.assertEqual(self.svc.pushes, [])
+        self.run_quietly(at(7, 0), cy=token_error())
+        self.run_tick(at(7, 5), cy=token_error())
+        self.run_tick(at(21, 55), cy=token_error())
+        self.assertEqual(self.svc.pushes, [SIGN_IN])
+
+    def test_a_kid_whose_token_failed_at_the_rollover_has_no_baseline_and_still_gets_the_push(self):
+        self.run_quietly(at(0, 5, day=19), cy=token_error())
+        self.assertNotIn("cy", self.state()["baseline"]["kids"])
+        self.assertEqual(self.svc.pushes, [])  # the midnight run never pushes
+        self.run_quietly(at(7, 0, day=19), cy=token_error())
+        self.run_tick(at(7, 5, day=19), cy=token_error())
+        self.assertEqual(self.svc.pushes, [SIGN_IN])
+        self.assertEqual(self.state()["signin_pushed"], {"cy": "2026-12-19"})
+
+    def test_a_push_that_did_not_go_is_tried_again(self):
+        self.svc.push_ok = False
+        self.run_quietly(at(7, 0), cy=token_error())
+        self.assertNotIn("signin_pushed", self.state())
+        self.svc.push_ok = True
+        self.run_tick(at(7, 5), cy=token_error())
+        self.run_tick(at(7, 10), cy=token_error())
+        self.assertEqual(self.svc.pushes, [SIGN_IN, SIGN_IN])
+
+    def test_an_outage_never_pushes(self):
+        down = kd.KidError("Duolingo answered HTTP 503")
+        self.run_quietly(at(7, 0), cy=down)
+        self.run_quietly(at(0, 5, day=19), cy=down)
+        self.run_tick(at(7, 0, day=19), cy=down)
+        self.assertEqual(self.svc.pushes, [])
+
+
+class NoEmailTest(DayCase):
+    def test_nothing_is_emailed_on_its_own_but_a_run_by_hand_still_works(self):
+        self.run_tick(at(14, 0))
+        self.run_tick(at(23, 0))
+        self.assertEqual(self.svc.sent, [])
+        self.run_tick(at(14, 0), force=True)
+        self.assertEqual(len(self.svc.sent), 1)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.run_tick(at(14, 0), dry_run=True)
+        self.assertIn("Subject: Fri: Nudge", out.getvalue())
+
+    def test_a_missing_baseline_is_retried_until_measure_hours_end(self):
+        down = kd.KidError("Duolingo answered HTTP 503")
+        with self.assertLogs("lookout.homeroom.duolingo", "WARNING"):
+            self.run_tick(at(0, 5, day=19), cy=down)
+            for now in (at(14, 0, day=19), at(21, 55, day=19), at(22, 30, day=19)):
+                self.svc.fetches = 0
+                self.run_tick(now, cy=down)
+                self.assertEqual(self.state()["retried"], min(now, at(21, 55, day=19)).isoformat())
 
 
 def jwt(user=1):
@@ -1172,6 +1391,24 @@ class ConfigTest(unittest.TestCase):
     def load(self, **extra):
         with mock.patch.object(kd, "load_kids_config", return_value=dict(CFG, **extra)):
             return kd.load_config()
+
+    def test_send_at_and_carry_over_are_optional_and_checked(self):
+        self.load(send_at=None, carry_over=None)
+        self.load(carry_over={"max": 4, "since": "2026-12-21"})
+        for bad in ({"send_at": "1:55 PM"}, {"carry_over": 4}, {"carry_over": {"since": "2026-12-21"}},
+                    {"carry_over": {"max": 0, "since": "2026-12-21"}}, {"carry_over": {"max": True, "since": "2026-12-21"}},
+                    {"carry_over": {"max": "4", "since": "2026-12-21"}}, {"carry_over": {"max": 4}},
+                    {"carry_over": {"max": 4, "since": "Dec 21"}}):
+            with self.assertRaises(SystemExit, msg=str(bad)) as caught:
+                self.load(**bad)
+            self.assertIn(next(iter(bad)), str(caught.exception))
+
+    def test_a_config_file_without_send_at_loads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "config.json"
+            path.write_text(json.dumps({k: v for k, v in CFG.items() if k != "send_at"}))
+            with mock.patch("homeroom.config.CONFIG", path):
+                self.assertNotIn("send_at", kd.load_config())
 
     def test_the_new_settings_are_checked_and_all_of_them_are_optional(self):
         self.assertEqual(self.load()["required_lessons"], 4)

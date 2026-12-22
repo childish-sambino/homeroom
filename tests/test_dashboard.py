@@ -1,5 +1,5 @@
 """Tests for homeroom.dashboard, the family dashboard: today's cards for a mix of done, to-go, push, and token-error kids,
-the 2-minute cache and the courses-first read, the missing-baseline message, the last three weeks, the Xbox week, the
+carry-over, the 2-minute cache and the courses-first read, the missing-baseline message, the last three weeks, the Xbox week, the
 week so far, and the sign-in banners, and the server (localhost only, GET only, changes nothing). Synthetic data only, and nothing
 touches the network or the Keychain.
 
@@ -121,9 +121,9 @@ class TodayTest(unittest.TestCase):
         self.assertEqual((ann["state"], ann["count_text"], ann["minutes_text"], ann["streak_text"], ann["push_text"]),
                          ("done", "4 Spanish lessons", "25 min: Spanish 20, Chess 5", "7-day streak", None))
         self.assertEqual((ben["state"], ben["status"], ben["count_text"], ben["minutes_text"], ben["push_text"]),
-                         ("togo", "3 to go", "1 of 4 Spanish lessons", "25 min, all Spanish",
-                          "Push when Ben finishes, until 9 PM"))
-        self.assertEqual(dee["push_text"], "Pushed when Dee finished after the email")
+                         ("togo", "3 to go", "1 of 4 Spanish lessons", "25 min, all Spanish", None))
+        self.assertEqual(result["push_note"], "You’ll get a push when Ben finishes, until 9\u00a0PM.")
+        self.assertEqual(dee["push_text"], "Pushed when Dee finished")
         self.assertEqual((cy["state"], cy["status"]), ("unknown", "Can’t count"))
         self.assertEqual(cy["problem"], {"kind": "token", "text": "Cy’s Duolingo sign-in expired.",
                                          "detail": "Cy’s Duolingo sign-in expired, so today’s lessons can’t be counted. "
@@ -141,9 +141,9 @@ class TodayTest(unittest.TestCase):
         self.assertIn("duolingo-token-cy", fix["steps"][-1])
 
     def test_the_push_note_is_gone_once_the_watch_closes(self):
-        cards = by_key(self.today(day_of_lessons(), now=at(21, 30)))
-        self.assertIsNone(cards["ben"]["push_text"])
-        self.assertEqual(cards["dee"]["push_text"], "Pushed when Dee finished after the email")
+        result = self.today(day_of_lessons(), now=at(21, 30))
+        self.assertIsNone(result["push_note"])
+        self.assertEqual(by_key(result)["dee"]["push_text"], "Pushed when Dee finished")
 
     def test_a_push_that_went_out_is_not_mentioned_while_the_count_is_below_the_goal(self):
         svc = day_of_lessons()
@@ -223,6 +223,7 @@ class TodayTest(unittest.TestCase):
     def test_everyone_done_says_so(self):
         result = self.today(FakeServices({k["key"]: snap(104, 1100) for k in KIDS}))
         self.assertEqual((result["verdict"], result["verdict_state"]), ("Everyone finished today’s lessons.", "done"))
+        self.assertIsNone(result["push_note"])  # nobody is left to push for
 
     def test_the_lessons_that_counted_are_listed_level_by_level(self):
         st = state()
@@ -234,6 +235,83 @@ class TodayTest(unittest.TestCase):
         svc.snaps["ann"] = current
         ann = by_key(self.today(svc, st))["ann"]
         self.assertEqual(ann["levels"], ["Food (skill): 2 sessions", "Travel (story): 1 session, turned legendary"])
+
+
+CARRY = {"max": 4, "since": "2026-12-14"}
+CFG_CARRY = dict(CFG, carry_over=CARRY)
+
+
+class CarryTodayTest(unittest.TestCase):
+    def setUp(self):
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        self.dir = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.history = self.dir / "history.jsonl"
+
+    def today(self, yesterday, scores, cfg=CFG_CARRY, st=None, **errors):
+        """The page's cards for kids who did `yesterday`'s lessons the day before and are at `scores` over 100 now."""
+        day = datetime.date(2026, 12, 17)
+        self.history.write_text("".join(json.dumps(row(kid, day, n)) + "\n" for kid, n in yesterday.items()))
+        snaps = {k["key"]: snap(100 + scores.get(k["key"], 0), 1100) for k in KIDS}
+        snaps.update(errors)
+        return dashboard.today(cfg, st or {"baseline": baseline()}, at(19, 0), FakeServices(snaps),
+                               cache=self.dir / "cache.json", history_path=self.history)
+
+    def test_carried_lessons_count_toward_the_goal_and_are_named(self):
+        result = self.today({"ann": 6, "ben": 8, "cy": 4}, {"ann": 1, "cy": 6, "dee": 4})
+        cards = by_key(result)
+        pick = lambda k, *fields: tuple(cards[k][f] for f in fields)
+        self.assertEqual(pick("ann", "state", "status", "lessons", "carried", "extra"), ("togo", "1 to go", 1, 2, 0))
+        self.assertEqual(pick("ann", "carried_text", "carries_text", "count_text"),
+                         ("2 carried over from yesterday", None, "1 Spanish lesson today"))
+        self.assertEqual(pick("ben", "state", "status", "lessons", "carried", "extra", "push_text"),
+                         ("done", "Free day", 0, 4, 0, None))
+        self.assertEqual(pick("cy", "status", "carried", "extra", "carries_text", "count_text"),
+                         ("Done", 0, 2, "2 extra carry over to tomorrow", "6 Spanish lessons"))
+        self.assertEqual(pick("dee", "status", "extra", "carried_text", "carries_text"), ("Done", 0, None, None))
+        self.assertEqual(result["verdict"], "Ann still needs 1 Spanish lesson.")
+
+    def test_only_what_carries_is_counted_as_extra(self):
+        cards = by_key(self.today({"cy": 6}, {"ann": 9, "cy": 3}))
+        self.assertEqual((cards["ann"]["extra"], cards["ann"]["carries_text"]),
+                         (4, "4 extra carry over to tomorrow, the most allowed"))
+        self.assertEqual((cards["cy"]["extra"], cards["cy"]["carries_text"]), (1, "1 extra carries over to tomorrow"))
+
+    def test_without_carry_over_every_lesson_past_the_goal_is_an_extra(self):
+        ann = by_key(self.today({"ann": 9}, {"ann": 9}, cfg=CFG))["ann"]
+        self.assertEqual((ann["carried"], ann["extra"], ann["carries_text"], ann["count_text"]),
+                         (0, 5, None, "9 Spanish lessons"))
+
+    def test_a_kid_whose_carry_covers_the_day_is_done_even_when_nothing_can_be_counted(self):
+        st = {"baseline": baseline()}
+        del st["baseline"]["kids"]["cy"]
+        result = self.today({"ann": 8, "ben": 8, "cy": 8}, {"dee": 4}, st=st, ann=kd.KidError("rejected", token=True),
+                            ben=kd.KidError("Duolingo answered HTTP 503"))
+        cards = by_key(result)
+        for key, problem in (("ann", "token"), ("ben", "unreachable"), ("cy", "untracked")):
+            card = cards[key]
+            self.assertEqual((card["state"], card["status"], card["problem"]["kind"], card["lessons"], card["extra"]),
+                             ("done", "Free day", problem, None, 0))
+        self.assertEqual([f["key"] for f in result["fixes"]], ["ann"])
+        self.assertEqual((result["verdict"], result["verdict_state"], result["push_note"]),
+                         ("Everyone is done for today.", "done", None))
+
+    def test_an_outage_still_says_so_unless_every_kid_is_on_a_free_day(self):
+        down = kd.KidError("Duolingo answered HTTP 503")
+        errors = {k["key"]: down for k in KIDS}
+        some = self.today({"ann": 8}, {}, **errors)
+        self.assertEqual((some["verdict_state"], by_key(some)["ann"]["status"]), ("unknown", "Free day"))
+        self.assertTrue(some["verdict"].startswith("Couldn’t reach Duolingo at 7:00 PM"))
+        (self.dir / "cache.json").unlink()
+        everyone = self.today({k["key"]: 8 for k in KIDS}, {}, **errors)
+        self.assertEqual((everyone["verdict"], everyone["verdict_state"], everyone["check_ok"]),
+                         ("Everyone is done for today.", "done", False))
+
+    def test_a_kid_that_cant_be_counted_still_shows_what_was_carried_in(self):
+        cy = by_key(self.today({"cy": 7}, {}, cy=kd.KidError("rejected", token=True)))["cy"]
+        self.assertEqual((cy["state"], cy["carried"], cy["carried_text"], cy["extra"]),
+                         ("unknown", 3, "3 carried over from yesterday", 0))
 
 
 class CacheTest(unittest.TestCase):
@@ -358,7 +436,7 @@ class RecentTest(unittest.TestCase):
             rows.append(row("cy", day, 4))
         self.write(rows)
         kids = {k["key"]: k for k in dashboard.recent_days(CFG, at(14, 0), self.history)["kids"]}
-        self.assertEqual(kids["ann"]["summary"], "Goal met 17 of 19 days · 30 min a day")
+        self.assertEqual(kids["ann"]["summary"], "Goal met 17 of 19 days · 30\u00a0min a day")
         self.assertEqual(kids["cy"]["summary"], "Goal met 20 of 20 days")
         self.assertEqual(kids["dee"]["summary"], "No days recorded yet")
         cells = {d["date"]: d for d in kids["ann"]["days"]}
@@ -369,6 +447,34 @@ class RecentTest(unittest.TestCase):
         self.assertEqual({k: cells[TODAY][k] for k in ("lessons", "goal", "minutes")},
                          {"lessons": None, "goal": None, "minutes": None})
         self.assertEqual(cells["2026-12-09"]["label"], "Wed, Dec 9")
+
+
+class RecentCarryTest(unittest.TestCase):
+    def ann(self, days, cfg):
+        """Ann's three weeks, read on Dec 18, from {date: lessons}."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "history.jsonl"
+            path.write_text("".join(json.dumps(row("ann", day, n)) + "\n" for day, n in days.items()))
+            return dashboard.recent_days(cfg, at(14, 0), path)["kids"][0]
+
+    def test_a_days_goal_counts_what_was_carried_into_it_from_since_on(self):
+        lessons = {12: 9, 13: 2, 14: 8, 15: 0, 16: 6, 17: 1}
+        ann = self.ann({datetime.date(2026, 12, d): n for d, n in lessons.items()}, CFG_CARRY)
+        cells = {int(d["date"][-2:]): (d["lessons"], d["goal"], d["carried"], d["by_carry"]) for d in ann["days"]}
+        self.assertEqual(cells[12], (9, True, None, False))  # before since, so its extras go nowhere
+        self.assertEqual(cells[13], (2, False, None, False))
+        self.assertEqual(cells[14], (8, True, None, False))
+        self.assertEqual(cells[15], (0, True, 4, True))  # a free day
+        self.assertEqual(cells[16], (6, True, None, False))
+        self.assertEqual(cells[17], (1, False, 2, False))  # short, with the carry counted
+        self.assertEqual(cells[18], (None, None, None, False))
+        self.assertEqual(ann["summary"], "Goal met 4 of 6 days")
+
+    def test_a_carry_from_before_the_weeks_shown_reaches_their_first_day(self):
+        cfg = dict(CFG, carry_over={"max": 4, "since": "2026-11-01"})
+        ann = self.ann({datetime.date(2026, 11, 10): 7, datetime.date(2026, 11, 28): 1}, cfg)
+        first = ann["days"][0]
+        self.assertEqual((first["date"], first["goal"], first["carried"]), ("2026-11-28", True, 3))
 
 
 def saved_week(kids):
@@ -647,6 +753,14 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.ask("GET", "/elsewhere")[0], 404)
         self.assertEqual(self.ask("POST", "/api/today")[0], 501)  # no write route at all
         self.assertEqual(self.files.state.read_bytes(), before)
+
+    def test_both_reads_count_the_carry_over_from_the_history_file(self):
+        self.files.history.write_text(json.dumps(row("ben", datetime.date(2026, 12, 17), 7)) + "\n")
+        self.config = lambda: CFG_CARRY
+        self.serve()
+        ben = by_key(json.loads(self.ask("GET", "/api/today")[1]))["ben"]
+        self.assertEqual((ben["carried"], ben["status"]), (3, "Done"))
+        self.assertEqual(json.loads(self.ask("GET", "/api/recent")[1])["carry_max"], 4)
 
     def test_the_clock_is_read_while_holding_the_lock_so_a_waiting_request_sees_the_fresh_cache(self):
         held = []

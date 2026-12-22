@@ -2,6 +2,7 @@
   "timezone": "America/Chicago",
   "send_at": "13:55",
   "required_lessons": 4,
+  "carry_over": {"max": 4, "since": "2026-12-21"},
   "measure_hours": ["07:00", "22:00"],
   "follow_up_until": "21:00",
   "from": "sender@example.com",

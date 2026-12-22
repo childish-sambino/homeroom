@@ -14,7 +14,7 @@ def load_config():
         sys.exit(f"{CONFIG} isn't valid JSON ({err})")
     if cfg is None:
         sys.exit(f"missing {CONFIG}")
-    for key in ("timezone", "send_at", "required_lessons", "from", "to", "kids"):
+    for key in ("timezone", "required_lessons", "from", "to", "kids"):
         if key not in cfg:
             sys.exit(f"{CONFIG} has no {key!r}")
     for kid in cfg["kids"]:

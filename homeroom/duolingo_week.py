@@ -4,8 +4,8 @@ learned, and chess games and rating.
 On the `weekly` block's send_day at send_at (Saturday 8:00 AM in the example config) the job emails the previous seven
 local days, Saturday through Friday, to the config's recipients. It reads the daily rows the Duolingo job keeps in
 data/history.jsonl, so it makes no Duolingo requests of its own. The email opens with one sentence about the lesson
-goal, then a summary row per kid (days that met the goal, week time), then a section per kid. The plain-text part
-follows the same order.
+goal, then a summary row per kid (days that met the goal, week time), then a section per kid. With `carry_over`, lessons
+carried into a day count toward its goal (homeroom.history). The plain-text part follows the same order.
 
 The Duolingo job calls tick() after its own, on the same 5-minute run, so Friday's row is written by the midnight
 rollover before the email is built. A day with no row shows "No data", and so does a day whose row came from before
@@ -21,12 +21,11 @@ Usage:
 
 import datetime
 import html
-import json
 import sys
 
 from lookout import joblog, jsonfile
 
-from homeroom import week
+from homeroom import history, week
 from homeroom.duolingo import course_title, join_names, ordered_parts, part_label, row_parts, track_html
 from homeroom.mail import FONT, SLATE, TRACK, MailAttempted, page_html, td
 from homeroom.paths import CONFIG, WEEK_PREVIEW
@@ -36,29 +35,13 @@ log = joblog.get(__name__)
 LOOKBACK = datetime.timedelta(days=7)  # rows kept from before the week, to tell how far words and chess moved
 
 
-def load_rows(history_path, window):
-    """{kid key: {date: row}} from the history file, for the week and the seven days before it. A later line for the
-    same kid and date wins. A line that isn't a JSON object is skipped, and a missing file gives {}."""
-    first, last = (window[0] - LOOKBACK).isoformat(), window[-1].isoformat()
-    try:
-        lines = history_path.read_text().splitlines()
-    except FileNotFoundError:
-        return {}
-    rows = {}
-    for number, line in enumerate(lines, 1):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            row = None
-        if not isinstance(row, dict):
-            log.warning(f"{history_path.name} line {number} isn't a JSON object; skipped")
-            continue
-        date = row.get("date")
-        if isinstance(date, str) and first <= date <= last and row.get("kid"):
-            rows.setdefault(row["kid"], {})[date] = row
-    return rows
+def load_rows(history_path, window, carry_over=None):
+    """history.load_rows for the week and the seven days before it, or from `carry_over`'s first day when that is
+    earlier, so the carry into each day can be worked out."""
+    first = window[0] - LOOKBACK
+    if carry_over:
+        first = min(first, history.since(carry_over))
+    return history.load_rows(history_path, first, window[-1])
 
 
 def newest(rows, dates, field):
@@ -75,9 +58,10 @@ def moved(start, end, field):
     return max(0, (end.get(field) or 0) - (start.get(field) or 0))
 
 
-def kid_week(kid, rows, window, required):
-    """One kid's week from their {date: row}: a row per day (`known` is False for a day with no history row), the
-    totals, and the words and chess changes."""
+def kid_week(kid, rows, window, required, carry_over=None):
+    """One kid's week from their {date: row}: a row per day (`known` is False for a day with no history row, `carried`
+    is the lessons carried into it, and `met` whether it reached the goal), the totals, and the words and chess
+    changes."""
     days, subjects = [], {}
     for day in window:
         row = rows.get(day.isoformat())
@@ -87,7 +71,11 @@ def kid_week(kid, rows, window, required):
             parts = row_parts(row, kid["language_course"]) or ({"other": minutes} if minutes else {})
             for subject, n in parts.items():
                 subjects[subject] = subjects.get(subject, 0) + n
-        days.append({"date": day, "known": row is not None, "lessons": row["new_lessons"] if row else None,
+        carried = history.carried_into(rows, day, required, carry_over)
+        lessons = row["new_lessons"] if row else None
+        days.append({"date": day, "known": row is not None, "lessons": lessons, "carried": carried,
+                     "carry_over": carry_over, "late_at": row.get("partial") if row else None,
+                     "met": None if lessons is None else not history.still_needed(lessons, carried, required),
                      "minutes": minutes, "parts": parts})
     known = [d for d in days if d["known"]]
     timed = [d["minutes"] for d in days if d["minutes"] is not None]
@@ -97,7 +85,7 @@ def kid_week(kid, rows, window, required):
     chess_end, chess_start = newest(rows, dates, "chess"), newest(rows, before, "chess")
     week_out = {
         "name": kid["name"], "title": course_title(kid["language_course"]), "days": days,
-        "known_days": len(known), "goal_days": sum(1 for d in known if d["lessons"] >= required),
+        "known_days": len(known), "goal_days": sum(d["met"] for d in known),
         "lessons": sum(d["lessons"] for d in known), "minutes": sum(timed) if timed else None, "subjects": subjects,
         "words_end": words_end, "words_new": max(0, words_end - words_start) if None not in (words_end, words_start) else None,
         "chess_end": chess_end, "games": None,
@@ -138,6 +126,12 @@ def day_html(day, title):
         return html.escape(day_text(day, title))
     return ", ".join(f'{html.escape(label_for(k, title))} <span style="white-space:nowrap">{week.minutes_text(n)}</span>'
                      for k, n in ordered_parts(day["parts"]))
+
+
+def lessons_text(day):
+    if not day["known"]:
+        return "No data"
+    return f"{day['lessons']}, plus {day['carried']} carried over" if day["carried"] else str(day["lessons"])
 
 
 def words_text(w):
@@ -207,7 +201,7 @@ def build_text(weeks, window, lead):
                      f"{count_text(w['lessons'], 'lesson', 'lessons')}, {time}")
     for w in weeks:
         lines += ["", w["name"].upper(), "  Lessons"]
-        lines += [f"    {week.day_label(d['date'])}  {d['lessons'] if d['known'] else 'No data'}" for d in w["days"]]
+        lines += [f"    {week.day_label(d['date'])}  {lessons_text(d)}" for d in w["days"]]
         lines.append("  Time")
         lines += [f"    {week.day_label(d['date'])}  {time_text(d['minutes'])}" for d in w["days"]]
         if w["subjects"]:
@@ -246,7 +240,7 @@ def kid_html(w, scale, required):
                 + td("padding:3px 0;vertical-align:middle", middle)
                 + td(f"padding:3px 0 3px 10px;{label};text-align:right;white-space:nowrap;width:72px", value) + "</tr>")
 
-    lessons = [day_row(d, track_html({"lessons": d["lessons"]}, required) if d["known"] else "",
+    lessons = [day_row(d, track_html(d, required) if d["known"] else "",
                        str(d["lessons"]) if d["known"] else "No data") for d in w["days"]]
     time = [day_row(d, week.bar_html(week.bar_percent(d["minutes"], scale)) if d["minutes"] is not None else "",
                     time_text(d["minutes"])) for d in w["days"]]
@@ -280,7 +274,7 @@ def build_html(weeks, lead, required):
 def build_email(cfg, rows, window):
     """(subject, plain text, html) for the week `window`. `rows` is load_rows()'s {kid key: {date: row}}."""
     required = cfg["required_lessons"]
-    weeks = [kid_week(k, rows.get(k["key"], {}), window, required) for k in cfg["kids"]]
+    weeks = [kid_week(k, rows.get(k["key"], {}), window, required, cfg.get("carry_over")) for k in cfg["kids"]]
     lead = headline(weeks, window)
     return subject_line(weeks, window), build_text(weeks, window, lead), build_html(weeks, lead, required)
 
@@ -309,7 +303,7 @@ def tick(cfg, state_path, history_path, now, svc, *, force=False, dry_run=False,
         week.record(wstate, day, attempt_at=now.isoformat())
         jsonfile.save(state_path, state, indent=None)
     window = week.window_dates(day)
-    subject, text, html_body = build_email(cfg, load_rows(history_path, window), window)
+    subject, text, html_body = build_email(cfg, load_rows(history_path, window, cfg.get("carry_over")), window)
     if dry_run:
         preview.parent.mkdir(parents=True, exist_ok=True)
         preview.write_text(html_body)

@@ -15,7 +15,7 @@ setup = [
 
 [jobs.duolingo]
 title = "Duolingo check"
-about = "Emails a daily Duolingo check at the configured send time (data/config.json): per kid, new language lessons toward the day's goal, XP, minutes split by subject, and streak. Also emails a weekly Duolingo summary on the weekly block's send_day and send_at, covering the previous Saturday through Friday from data/history.jsonl. The agent runs every 5 minutes; it takes each day's baseline after midnight. During measure_hours each run makes one small request per kid, and more only when a kid's XP rose, to split the day's minutes by subject. Until follow_up_until it pushes once when a kid the daily email showed short finishes the lessons, through the shared jobs Pushover app unless the job sets a push_app. A kid whose Keychain token (duolingo-token-<key>) is missing or rejected shows up in the email as needing a new one."
+about = "Counts each kid's new Duolingo language lessons toward the day's goal, with extra lessons carried to the next day when the config has a carry_over block. Until follow_up_until it pushes once when a kid has done what the day needs, through the shared jobs Pushover app unless the job sets a push_app. A kid whose Keychain token (duolingo-token-<key>) is missing or rejected gets one push a day saying so. With send_at in data/config.json it also emails a daily check (per kid: lessons, XP, minutes split by subject, and streak), and with a weekly block a summary of the previous Saturday through Friday from data/history.jsonl. The agent runs every 5 minutes; it takes each day's baseline after midnight. During measure_hours each run makes one small request per kid, and more only when a kid's XP rose or a count is due."
 
 secrets = ["gmail-app-password", "duolingo-token-*"]
 files = ["data/config.json", "data/state.json", "data/history.jsonl"]
@@ -46,7 +46,7 @@ log = "data/xbox.log"
 # whose state it reads.
 [jobs.dashboard]
 title = "Homeroom dashboard"
-about = "Serves the family dashboard on http://localhost:8768/: each kid's Duolingo lessons today toward the goal, minutes by subject, streak, and the evening push, read live at most every 2 minutes (data/dashboard-cache.json); the last three weeks of lessons and minutes from data/history.jsonl; this week's Xbox time so far and last week's per game from data/xbox/; and a fix note when a kid's Duolingo token or the Microsoft sign-in has expired. It only reports: nothing on it sends email or changes a setting."
+about = "Serves the family dashboard on http://localhost:8768/: each kid's Duolingo lessons today toward the goal (with any carried over and the extras for tomorrow), minutes by subject, streak, and the finish push, read live at most every 2 minutes (data/dashboard-cache.json); the last three weeks of lessons and minutes from data/history.jsonl; this week's Xbox time so far and last week's per game from data/xbox/; and a fix note when a kid's Duolingo token or the Microsoft sign-in has expired. It only reports: nothing on it sends email or changes a setting."
 secrets = ["duolingo-token-*"]
 
 [[jobs.dashboard.agents]]

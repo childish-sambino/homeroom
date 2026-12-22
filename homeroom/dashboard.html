@@ -15,7 +15,7 @@
   --ground: #EFF3F1; --board: #234038; --board-ink: #F3F6F2; --board-red: #F6A59E;
   --ink: #1E2B27; --ink-2: #56655F; --rule: #C5D0CB;
   --gold: #F2B705; --gold-line: #7A5600; --on-gold: #1E2B27;
-  --blue: #2D5DA6; --red: #B3261E; --bar: #234038; --track: #D5DED9;
+  --blue: #2D5DA6; --red: #B3261E; --bar: #234038; --track: #D5DED9; --carry: #7A5600; --carry-fill: #FCE8A6;
   --display: ui-rounded, "SF Pro Rounded", system-ui, sans-serif;
 }
 @media (prefers-color-scheme: dark) {
@@ -23,7 +23,7 @@
     color-scheme: dark;
     --ground: #1A2E29; --board: #234038; --board-ink: #F3F6F2; --board-red: #F6A59E;
     --ink: #F3F6F2; --ink-2: #A9B8B1; --rule: #34504A;
-    --blue: #8FB3F0; --red: #F28B82; --bar: #8FB0A4; --track: #2C4540;
+    --blue: #8FB3F0; --red: #F28B82; --bar: #8FB0A4; --track: #2C4540; --carry: #F2B705; --carry-fill: #E8D595;
   }
 }
 * { box-sizing: border-box; }
@@ -56,7 +56,7 @@ main { max-width: 1040px; margin: 0 auto; padding: 18px 16px 56px; }
 .roll:empty { display: none; }
 details.kid { border-top: 1px solid var(--rule); }
 details.kid:last-child { border-bottom: 1px solid var(--rule); }
-details.kid > summary { list-style: none; cursor: pointer; display: grid; grid-template-columns: minmax(0, 6.2rem) auto minmax(0, 1fr) 14px; gap: 2px 10px; align-items: center; padding: 11px 0; min-height: 48px; }
+details.kid > summary { list-style: none; cursor: pointer; display: grid; grid-template-columns: minmax(0, 6.2rem) auto minmax(max-content, 1fr) 14px; gap: 2px 10px; align-items: center; padding: 11px 0; min-height: 48px; }
 details.kid > summary::-webkit-details-marker { display: none; }
 .name { font: 600 22px/1.2 var(--display); overflow-wrap: anywhere; min-width: 0; }
 .stars { display: flex; align-items: center; gap: 3px; }
@@ -64,19 +64,26 @@ details.kid > summary::-webkit-details-marker { display: none; }
 .star path { fill: none; stroke: var(--blue); stroke-width: 1.6; stroke-linejoin: round; }
 .star.on path { fill: var(--gold); stroke: var(--gold-line); stroke-width: 1.4; }
 .star.dash path { stroke: var(--ink-2); stroke-dasharray: 2.6 2.6; }
+.star.carried path { fill: url(#hatch); stroke: var(--carry); stroke-width: 1.6; }
+#hatch rect { fill: #FADA6E; }
+#hatch line { stroke: var(--gold-line); stroke-width: 1.1; }
 @keyframes stamp { from { transform: rotate(var(--tilt, 0deg)) scale(1.15); } to { transform: rotate(var(--tilt, 0deg)) scale(1); } }
 .star.stamp { animation: stamp 200ms ease-out; }
 @media (prefers-reduced-motion: reduce) { .star.stamp { animation: none; } }
 .extra { font: 600 15px var(--display); margin-left: 2px; }
-.status { font: 600 16px/1.2 var(--display); text-align: right; overflow-wrap: anywhere; min-width: 0; }
+.status { font: 600 16px/1.2 var(--display); text-align: right; white-space: nowrap; }
+/* Below 360px an uncounted kid's long status can't sit on one line beside a name, so it wraps between words. */
+@media (max-width: 359px) { details.kid.unknown > summary { grid-template-columns: minmax(0, 6.2rem) auto minmax(min-content, 1fr) 14px; } .kid.unknown .status { white-space: normal; } }
 .kid.togo .status { color: var(--blue); }
 .kid.unknown .status { color: var(--ink-2); }
 .kid.unknown.bad .status { color: var(--red); }
 .chev { width: 8px; height: 8px; border: solid var(--ink-2); border-width: 0 2px 2px 0; transform: rotate(45deg); margin: -3px 0 0 2px; justify-self: end; }
 details[open] > summary .chev { transform: rotate(225deg); margin-top: 3px; }
-.line { grid-column: 1 / -1; font-size: 14px; overflow-wrap: anywhere; }
+.line { grid-column: 1 / -1; font-size: 14px; overflow-wrap: anywhere; contain: inline-size; }  /* so a long line can't widen the status column */
 .line.problem { color: var(--red); font-weight: 600; }
-.line.note { color: var(--blue); }
+.line.carry { color: var(--ink-2); }
+.push-note { margin: -4px 0 12px; font-size: 14px; color: var(--ink-2); }
+.push-note:empty { display: none; }
 .body { padding: 2px 0 14px; font-size: 15px; }
 .body p { margin: 0 0 4px; }
 .body .muted { color: var(--ink-2); font-size: 14px; }
@@ -109,6 +116,8 @@ table.days td { padding: 0; }
 .c { display: flex; align-items: center; justify-content: center; aspect-ratio: 1 / 1; border-radius: 5px; font: 700 12px/1 var(--display); border: 1.5px solid transparent; }
 @media (min-width: 900px) { .c { font-size: 15px; border-radius: 7px; } table.days { border-spacing: 3px; width: calc(100% + 6px); margin: -3px; } table.days th.ws { width: 46px; font-size: 11px; white-space: nowrap; } }
 .c.met { background: var(--gold) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2.3l2.9 6.2 6.8.9-5 4.7 1.3 6.7L12 17.4 6 20.8l1.3-6.7-5-4.7 6.8-.9z' fill='%23FADA6E'/%3E%3C/svg%3E") center / 92% no-repeat; color: var(--on-gold); border-color: var(--gold-line); }
+.c.met.carry { position: relative; overflow: hidden; background: var(--carry-fill); }
+.c.met.carry::after { content: ""; position: absolute; right: 0; bottom: 0; width: 42%; height: 42%; background: repeating-linear-gradient(135deg, var(--gold-line) 0 1px, transparent 1px 3px); clip-path: polygon(100% 0, 100% 100%, 0 100%); }
 .c.short { color: var(--blue); border-color: var(--blue); }
 .c.nodata, .c.pending { border: 1.5px dashed var(--ink-2); color: var(--ink-2); }
 .c.today { box-shadow: 0 0 0 2px var(--ink); }
@@ -142,6 +151,9 @@ details.last { margin-top: 18px; }
 </style>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs><pattern id="hatch" patternUnits="userSpaceOnUse" width="5" height="5" patternTransform="rotate(45)"><rect width="5" height="5"/><line x1="2" y1="0" x2="2" y2="5"/></pattern></defs>
+</svg>
 <header class="band">
   <div class="band-in">
     <h1>Homeroom</h1>
@@ -154,6 +166,7 @@ details.last { margin-top: 18px; }
     <section aria-label="Today">
       <p id="verdict" class="verdict" role="status" aria-live="polite">Checking Duolingo…</p>
       <div id="kids" class="roll"></div>
+      <p id="push-note" class="push-note"></p>
       <div id="fixes"></div>
       <p id="fresh" class="fresh"></p>
       <p id="fresh-alert" class="fresh bad" role="alert"></p>
@@ -267,10 +280,10 @@ function renderHeader() {
   check.className = today && today.check_ok === false ? "bad" : "";
 }
 
-function star(on, index, dashed, stamp) {
+function star(look, index, stamp) {
   const svg = document.createElementNS(SVG, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("class", "star" + (on ? " on" : "") + (dashed ? " dash" : "") + (stamp ? " stamp" : ""));
+  svg.setAttribute("class", "star" + (look ? " " + look : "") + (stamp ? " stamp" : ""));
   svg.style.setProperty("--tilt", TILTS[index % TILTS.length] + "deg");
   const path = document.createElementNS(SVG, "path");
   path.setAttribute("d", STAR);
@@ -281,10 +294,24 @@ function star(on, index, dashed, stamp) {
 function stars(k, stamp) {
   const row = el("span", null, "stars");
   row.setAttribute("aria-hidden", "true");
-  const filled = Math.min(k.lessons || 0, k.required);
-  for (let i = 0; i < k.required; i++) row.append(star(i < filled, i, k.lessons == null, stamp && i === k.required - 1));
-  if ((k.lessons || 0) > k.required) row.append(el("span", "+" + (k.lessons - k.required), "extra"));
+  const carried = Math.min(k.carried || 0, k.required);
+  const filled = Math.min(carried + (k.lessons || 0), k.required);
+  for (let i = 0; i < k.required; i++) {
+    const look = i < carried ? "carried" : i < filled ? "on" : k.lessons == null ? "dash" : "";
+    row.append(star(look, i, stamp && i === k.required - 1));
+  }
+  // A copy cached before cards had `extra` counts every lesson past the goal.
+  const extra = k.extra != null ? k.extra : Math.max(0, (k.lessons || 0) - k.required);
+  if (extra) row.append(el("span", "+" + extra, "extra"));
   return row;
+}
+
+// What a screen reader hears for the stars.
+function spoken(k) {
+  const carried = k.carried || 0;
+  if (k.lessons == null) return "no count" + (carried ? ", " + carried + " carried over" : "");
+  if (carried + k.lessons > k.required) return plural(k.lessons, "lesson") + (carried ? " today, plus " + carried + " carried over" : "");
+  return (carried + k.lessons) + " of " + plural(k.required, "lesson") + (carried ? ", " + carried + " of them carried over" : "");
 }
 
 function code(parent, text) {
@@ -301,13 +328,18 @@ function kidRow(k, stamp) {
   row.open = opened.has(row.dataset.open);
   const summary = el("summary");
   summary.append(el("span", k.name, "name"), stars(k, stamp));
-  summary.append(el("span", k.lessons == null ? "no count" : k.lessons + " of " + plural(k.required, "lesson"), "vh"),
+  summary.append(el("span", spoken(k), "vh"),
                  el("span", k.status, "status"));
   const chev = el("span", null, "chev");
   chev.setAttribute("aria-hidden", "true");
   summary.append(chev);
   if (k.problem) summary.append(el("span", k.problem.text, "line problem"));
-  else if (k.push_text && k.state === "togo") summary.append(el("span", k.push_text, "line note"));
+  if (k.carried_text) {
+    const line = el("span", k.carried_text, "line carry");
+    line.setAttribute("aria-hidden", "true");  // the count above has already said it
+    summary.append(line);
+  }
+  if (k.carries_text) summary.append(el("span", k.carries_text, "line carry"));
   row.append(summary);
   const body = el("div", null, "body");
   if (k.title) body.append(el("p", k.title, "muted"));
@@ -352,7 +384,7 @@ function renderToday() {
   let text = null, cls = "verdict";
   if (todayError) { text = todayError; cls += " problem"; }
   else if (today && today.message) { text = today.message; cls += today.message_problem ? " problem" : ""; }
-  else if (today) { text = today.verdict; cls += today.check_ok === false ? " problem" : ""; }
+  else if (today) { text = today.verdict; cls += today.check_ok === false && today.verdict_state !== "done" ? " problem" : ""; }
   if (text != null) {
     put("verdict", text, () => document.createTextNode(text));
     verdict.className = cls;
@@ -365,6 +397,7 @@ function renderToday() {
     }
     prevStates = states;
     put("kids", today.kids, () => today.kids.map(k => kidRow(k, stamped.has(k.key))));
+    put("push-note", today.push_note || "", () => today.push_note ? document.createTextNode(today.push_note) : null);
     put("fixes", today.fixes || [], () => (today.fixes || []).map(fixBlock));
   } else if (recent && !today) {
     put("kids", ["loading", recent.kids, recent.required], () => recent.kids.map(k => placeholderRow(k, recent.required)));
@@ -387,21 +420,30 @@ function dayCell(day, key) {
   if (day.when === "today") {
     box.classList.add("today");
     const card = todayCard(key);
-    if (!card || card.state === "unknown" || card.lessons == null) {
+    const carried = (card && card.carried) || 0;
+    const plus = carried ? ", plus " + carried + " carried over" : "";
+    if (!card || card.state === "unknown" || (card.lessons == null && card.state !== "done")) {
       box.classList.add("pending");
-      note.textContent = "Today, " + day.label + ": not counted yet";
+      note.textContent = "Today, " + day.label + ": not counted yet" + plus;
     } else {
-      box.classList.add(card.state === "done" ? "met" : "short");
-      text = String(card.lessons);
-      note.textContent = "Today, " + day.label + ": " + plural(card.lessons, "lesson") + (card.state === "done" ? ", goal met" : " so far, short of the goal");
+      // A free day is done even when its lessons can't be counted, so there may be no number.
+      const done = card.state === "done", byCarry = done && carried && (card.lessons == null || card.lessons < card.required);
+      box.classList.add(done ? "met" : "short");
+      if (byCarry) box.classList.add("carry");
+      text = card.lessons == null ? "" : String(card.lessons);
+      note.textContent = "Today, " + day.label + ": " + (card.lessons == null ? "lessons not counted" : plural(card.lessons, "lesson"))
+        + (!done ? " so far" + plus + ", short of the goal" : byCarry ? ", goal met with " + carried + " carried over" : ", goal met");
     }
   } else if (day.lessons == null) {
     box.classList.add("nodata");
     note.textContent = day.label + ": no data";
   } else {
     box.classList.add(day.goal ? "met" : "short");
+    if (day.by_carry) box.classList.add("carry");
     text = String(day.lessons);
-    note.textContent = day.label + ": " + plural(day.lessons, "lesson") + (day.goal ? ", goal met" : ", short of the goal") + (day.minutes != null ? ", " + day.minutes + " min" : "");
+    const how = day.goal ? ", goal met" + (day.by_carry ? " with " + day.carried + " carried over" : "")
+      : (day.carried ? ", plus " + day.carried + " carried over" : "") + ", short of the goal";
+    note.textContent = day.label + ": " + plural(day.lessons, "lesson") + how + (day.minutes != null ? ", " + day.minutes + " min" : "");
   }
   box.textContent = text;
   box.title = note.textContent;
@@ -437,7 +479,7 @@ function gridKid(k, data) {
   return box;
 }
 
-const LEGEND = [["met", "Goal met"], ["short", "Short of the goal"], ["nodata", "No data"], ["pending today", "Today, not counted yet"]];
+const LEGEND = [["met", "Goal met"], ["met carry", "Goal met with carried-over lessons"], ["short", "Short of the goal"], ["nodata", "No data"], ["pending today", "Today, not counted yet"]];
 
 function renderRecent() {
   $("recent-note").textContent = recentError && recent ? "Couldn’t refresh these weeks (" + recentError + "); this is the last copy that loaded." : "";
@@ -446,12 +488,14 @@ function renderRecent() {
     return;
   }
   if (!recent) return;
-  $("recent-sub").textContent = "New lessons each day, goal " + recent.required + ". Weeks run Saturday to Friday.";
-  const states = recent.recent.kids.map(k => { const c = todayCard(k.key); return c ? c.state + ":" + c.lessons : null; });
+  const carryNote = recent.carry_max ? " Extra lessons carry over, up to " + recent.carry_max + "." : "";
+  $("recent-sub").textContent = "New lessons each day, goal " + recent.required + ". Weeks run Saturday to Friday." + carryNote;
+  const states = recent.recent.kids.map(k => { const c = todayCard(k.key); return c ? c.state + ":" + c.lessons + ":" + c.carried : null; });
   put("recent", [recent.recent, states, recent.required], () => recent.recent.kids.map(k => gridKid(k, recent.recent)));
-  put("legend", "legend", () => LEGEND.map(([cls, label]) => {
+  const carries = !!recent.carry_max;
+  put("legend", carries, () => LEGEND.filter(([cls]) => carries || cls !== "met carry").map(([cls, label]) => {
     const item = el("li");
-    const swatch = el("span", cls === "met" ? "4" : cls === "short" ? "2" : "", "c " + cls);
+    const swatch = el("span", cls === "met" ? "4" : cls === "met carry" ? "0" : cls === "short" ? "2" : "", "c " + cls);
     swatch.setAttribute("aria-hidden", "true");
     item.append(swatch, document.createTextNode(label));
     return item;

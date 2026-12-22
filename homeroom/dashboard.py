@@ -1,20 +1,21 @@
 """The family dashboard: a read-only page that answers "did the kids do their lessons today" at a glance.
 
-It shows, top to bottom: the day's answer in a sentence and a row per kid (new language lessons toward the day's
-goal, minutes by subject, streak, and whether the evening push went out, counted the same way as the daily email and
-`homeroom duolingo lessons`), collapsible steps for any sign-in the fixer has to redo, the last three weeks of lessons
-and minutes from data/history.jsonl (three rows that start on the weekly email's send day), and the Xbox minutes of
-the week so far as of the xbox job's last refresh (when the xbox block has `refresh_at`) above the last week the
-Saturday email sent (data/xbox/), with a note when the Microsoft sign-in expired. Nothing on the page sends email or
-changes a setting, and the server has no POST route.
+It shows, top to bottom: the day's answer in a sentence and a row per kid (new language lessons toward the day's goal,
+counted the same way as the daily email and `homeroom duolingo lessons`, plus any carried over from earlier days, minutes
+by subject, streak, and whether the finish push went out), a line saying a push is coming while someone is still to go,
+collapsible steps for any sign-in the fixer has to redo, the last three weeks of lessons and minutes from
+data/history.jsonl (three rows that start on the weekly email's send day), and the Xbox minutes of the week so far as of
+the xbox job's last refresh (when the xbox block has `refresh_at`) above the last week the Saturday email sent
+(data/xbox/), with a note when the Microsoft sign-in expired. Nothing on the page sends email or changes a setting, and
+the server has no POST route.
 
 The page is one file, homeroom/dashboard.html, and asks two endpoints. /api/today reads Duolingo, so its answer is
 kept in data/dashboard-cache.json for 2 minutes. Each refresh reads one small request per kid (courses and streak)
 plus the day's time, and the large course read only when that kid's language XP moved since the last full read, on
-the day's first read, or when the last full read is 15 minutes old. That rests on the rule the evening push uses: a
+the day's first read, or when the last full read is 15 minutes old. That rests on the rule the finish push uses: a
 lesson always earns language XP, and the age cap covers Duolingo's lagging per-level counts. The
 reads run side by side and stop waiting after DEADLINE seconds, and a kid that didn't answer shows a problem while
-the others still show. /api/recent reads only files.
+the others still show. /api/today also reads data/history.jsonl for the carry-over, and /api/recent reads only files.
 
 The server answers only to `Host: localhost:8768` or `127.0.0.1:8768` (the port in use), so a tunnel or proxy in front
 of it must send that Host and put a sign-in in front, since the page shows the kids' names and activity.
@@ -39,7 +40,7 @@ from lookout import joblog, jsonfile
 
 from homeroom import duolingo as kd
 from homeroom import duolingo_week as dw
-from homeroom import week
+from homeroom import history, week
 from homeroom import xbox as kx
 from homeroom.paths import DASHBOARD_CACHE, HISTORY, STATE, WEEKS, XBOX_STATE
 from homeroom.retry import KidError
@@ -123,49 +124,55 @@ def read_all(kids, baseline_kids, cached_snaps, svc, day, now, deadline=DEADLINE
 
 
 def short_clock(when):
-    """9 PM for 9:00 PM, else 9:30 PM."""
-    return f"{when.hour % 12 or 12} {'AM' if when.hour < 12 else 'PM'}" if not when.minute else kd.clock12(when)
+    """9 PM (with a no-break space) for 9:00 PM, else 9:30 PM."""
+    return f"{when.hour % 12 or 12}\u00a0{'AM' if when.hour < 12 else 'PM'}" if not when.minute else kd.clock12(when)
 
 
 def push_text(cfg, state, kid, live_state, now):
-    """Whether the evening push went out or is still to come, for a kid the afternoon email showed short; None for
-    any other kid, or when follow-ups are off. A push that went out is mentioned only while the count is at the goal,
-    so the note never contradicts the count."""
-    follow = state.get("follow_up") or {}
-    entry = (follow.get("kids") or {}).get(kid["key"]) if follow.get("date") == now.date().isoformat() else None
-    if not cfg.get("follow_up_until") or entry is None:
+    """"Pushed when Ann finished" once the finish push went, else None. It shows only while the kid reads done, so it
+    never contradicts the count."""
+    if not cfg.get("follow_up_until") or live_state != "done":
         return None
-    name = kid["name"]
-    if entry.get("pushed"):
-        return f"Pushed when {name} finished after the email" if live_state == "done" else None
-    if live_state == "togo" and kd.follow_ups_open(cfg, state, now):
-        return f"Push when {name} finishes, until {short_clock(kd.clock(cfg['follow_up_until']))}"
-    return None
+    entry = kd.follow_up_entries(state, now.date().isoformat()).get(kid["key"], {})
+    return f"Pushed when {kid['name']} finished" if entry.get("pushed") else None
 
 
-def kid_today(kid, base, measure, read, cfg, state, now):
-    """(the kid's card, the kid's kid_result). `read` is the kid's (snapshot, summary) or KidError, None without one.
-    Nothing here changes `base` or `measure`."""
+def push_note(cfg, cards, now):
+    """The line under the kids' rows while someone is still to go and a finish push can still go out; else None."""
+    names = [card["name"] for card in cards if card["state"] == "togo"]
+    if not kd.follow_ups_open(cfg, now) or not names:
+        return None
+    either = " or ".join(names) if len(names) <= 2 else ", ".join(names[:-1]) + ", or " + names[-1]
+    return f"You’ll get a push when {either} finishes, until {short_clock(kd.clock(cfg['follow_up_until']))}."
+
+
+def kid_today(kid, base, measure, read, cfg, state, now, carried=0):
+    """(the kid's card, the kid's kid_result). `read` is the kid's (snapshot, summary) or KidError, None without one,
+    and `carried` the lessons carried into today. Nothing here changes `base` or `measure`."""
     tz, day, required = now.tzinfo, now.date().isoformat(), cfg["required_lessons"]
     error = read if isinstance(read, KidError) else None
     current, summary = (None, None) if read is None or error else read
+    carry = {"carried": carried, "carry_over": cfg.get("carry_over")}
     levels = None
     if current is not None and base is not None:
         current = dict(current, at=now.isoformat())
         m = copy.deepcopy(measure) if measure is not None else kd.new_measure(base, day, tz)
         if summary is not None:
             kd.advance(m, current["courses"], summary["seconds"])
-        r = kd.kid_result(kid, base, current, summary, tz, day, measured=m if summary is not None else None)
+        r = kd.kid_result(kid, base, current, summary, tz, day, measured=m if summary is not None else None, **carry)
         levels = kd.count_lessons(base, current)[1]
     else:
-        r = kd.kid_result(kid, base, None, None, tz, day)
+        r = kd.kid_result(kid, base, None, None, tz, day, **carry)
     r["error"] = error
     live = kd.kid_state(r, required)
     lessons = r["lessons"]
     count_text = None
     if lessons is not None:
-        count_text = (f"{lessons} of {kd.lessons_phrase(required, r['title'])}" if lessons < required
-                      else kd.lessons_phrase(lessons, r["title"]))
+        if carried:  # the row's own lines already say what was carried
+            count_text = f"{kd.lessons_phrase(lessons, r['title'])} today"
+        else:
+            count_text = (f"{lessons} of {kd.lessons_phrase(required, r['title'])}" if lessons < required
+                          else kd.lessons_phrase(lessons, r["title"]))
         if r["late_at"] and lessons:
             count_text = f"At least {count_text}"
     problem, status = None, kd.state_word(r, required)
@@ -176,10 +183,14 @@ def kid_today(kid, base, measure, read, cfg, state, now):
                  "untracked": f"Today’s count didn’t start for {name}."}[kind]
         problem = {"kind": kind, "text": short, "detail": kd.unknown_reason(r)}
         status = "Not counted today" if kind == "untracked" else "Can’t count"
+    if kd.free_day(r, required) and not lessons:  # done whatever the count; a problem line still shows
+        status = "Free day"
     streak = r["streak"]
     card = {
         "key": kid["key"], "name": kid["name"], "title": r["title"], "state": live,
         "status": status, "lessons": lessons, "required": required,
+        "carried": carried, "extra": 0 if lessons is None else kd.extra_lessons(r, required),
+        "carried_text": kd.carried_note(r), "carries_text": kd.carries_note(r, required),
         "count_text": count_text,
         "late_text": f"Lessons before {r['late_at']} weren’t seen" if r["late_at"] else None,
         "levels": [kd.level_line(x) for x in levels] if levels else None,
@@ -194,7 +205,8 @@ def kid_today(kid, base, measure, read, cfg, state, now):
 def idle_card(kid, required, status):
     """A kid's row on a day with no count: nothing is read, so nothing is claimed."""
     return {"key": kid["key"], "name": kid["name"], "title": kd.clean_title(kd.course_title(kid.get("language_course"))),
-            "state": "unknown", "status": status, "lessons": None, "required": required, "count_text": None,
+            "state": "unknown", "status": status, "lessons": None, "required": required, "carried": 0, "extra": 0,
+            "carried_text": None, "carries_text": None, "count_text": None,
             "late_text": None, "levels": None, "minutes_text": None, "streak_text": None, "push_text": None,
             "problem": None}
 
@@ -225,7 +237,7 @@ def load_cache(path, day):
     return cached if isinstance(cached, dict) and cached.get("date") == day else {}
 
 
-def today(cfg, state, now, svc, cache=DASHBOARD_CACHE, deadline=DEADLINE):
+def today(cfg, state, now, svc, cache=DASHBOARD_CACHE, deadline=DEADLINE, history_path=HISTORY):
     """The /api/today payload for `now`: the cache when it's under 2 minutes old, else a fresh read. Never writes
     state.json."""
     day, required, fixer = now.date().isoformat(), cfg["required_lessons"], cfg.get("fixer")
@@ -240,7 +252,8 @@ def today(cfg, state, now, svc, cache=DASHBOARD_CACHE, deadline=DEADLINE):
         return {"date": day, "date_text": date_text, "required": required, "checked_at": None, "checked_text": None,
                 "check_text": None, "check_ok": None, "verdict": None, "verdict_state": None,
                 "kids": [idle_card(kid, required, status) for kid in cfg["kids"]],
-                "fixes": [] if early else [count_fix(fixer)], "message": message, "message_problem": not early}
+                "fixes": [] if early else [count_fix(fixer)], "message": message, "message_problem": not early,
+                "push_note": None}
     cached = load_cache(cache, day)
     if isinstance(cached.get("today"), dict) and isinstance(cached.get("at"), str):
         try:
@@ -252,14 +265,15 @@ def today(cfg, state, now, svc, cache=DASHBOARD_CACHE, deadline=DEADLINE):
     old_snaps = cached.get("snapshots") if isinstance(cached.get("snapshots"), dict) else {}
     reads = read_all(cfg["kids"], baseline["kids"], old_snaps, svc, day, now, deadline)
     measures = baseline.get("measure") or {}
+    carried = history.carried_by_kid(history_path, cfg, now.date())
     cards, results = [], []
     for kid in cfg["kids"]:
         card, r = kid_today(kid, baseline["kids"].get(kid["key"]), measures.get(kid["key"]), reads.get(kid["key"]),
-                            cfg, state, now)
+                            cfg, state, now, carried[kid["key"]])
         cards.append(card)
         results.append(r)
     outage = bool(results) and all(r["error"] is not None and not r["error"].token for r in results)
-    if outage:
+    if outage and not all(kd.free_day(r, required) for r in results):
         verdict = (f"Couldn’t reach Duolingo at {kd.clock12(now)}, so today’s lessons can’t be counted. "
                    "It tries again in about 2 minutes.")
         verdict_state = "unknown"
@@ -282,7 +296,7 @@ def today(cfg, state, now, svc, cache=DASHBOARD_CACHE, deadline=DEADLINE):
     payload = {"date": day, "date_text": date_text, "required": required, "checked_at": now.isoformat(),
                "checked_text": kd.clock12(now), "check_text": check_text, "check_ok": not outage,
                "verdict": verdict, "verdict_state": verdict_state, "kids": cards, "fixes": fixes, "message": None,
-               "message_problem": False}
+               "message_problem": False, "push_note": push_note(cfg, cards, now)}
     snaps = dict(old_snaps)  # a kid whose read failed keeps its last good one
     for kid in cfg["kids"]:
         read = reads.get(kid["key"])
@@ -301,26 +315,29 @@ def today(cfg, state, now, svc, cache=DASHBOARD_CACHE, deadline=DEADLINE):
 
 def recent_days(cfg, now, history_path):
     """The last three calendar weeks, starting on the weekly email's send day, one row of 7 days per week, for every
-    kid in config order."""
-    required, today_ = cfg["required_lessons"], now.date()
+    kid in config order. A day's `goal` counts the lessons carried into it, `carried` is how many those were, and
+    `by_carry` marks a day that met the goal only because of them."""
+    required, today_, carry_over = cfg["required_lessons"], now.date(), cfg.get("carry_over")
     block = cfg.get("weekly") or {"send_day": "Saturday"}
     first = week.latest_saturday(block, today_) - datetime.timedelta(days=7 * (RECENT_WEEKS - 1))
     days = [first + datetime.timedelta(days=n) for n in range(7 * RECENT_WEEKS)]
     past = [d for d in days if d < today_]
-    rows = dw.load_rows(history_path, past)
+    rows = dw.load_rows(history_path, past, carry_over)
     kids = []
     for kid in cfg["kids"]:
-        w = dw.kid_week(kid, rows.get(kid["key"], {}), past, required)
+        w = dw.kid_week(kid, rows.get(kid["key"], {}), past, required, carry_over)
         by_date = {d["date"]: d for d in w["days"]}
         cells = []
         for d in days:
             cell = {"date": d.isoformat(), "label": f"{week.day_label(d)}, {week.MONTHS[d.month - 1]} {d.day}",
                     "when": "past" if d < today_ else "today" if d == today_ else "future",
-                    "lessons": None, "goal": None, "minutes": None}
+                    "lessons": None, "goal": None, "carried": None, "by_carry": False, "minutes": None}
             if d in by_date:
                 cell["lessons"], cell["minutes"] = by_date[d]["lessons"], by_date[d]["minutes"]
+                cell["goal"] = by_date[d]["met"]
                 if cell["lessons"] is not None:
-                    cell["goal"] = cell["lessons"] >= required
+                    cell["carried"] = by_date[d]["carried"] or None
+                    cell["by_carry"] = cell["goal"] and cell["lessons"] < required
             cells.append(cell)
         timed = [c["minutes"] for c in cells if c["minutes"] is not None]
         if w["known_days"] == 0:
@@ -328,7 +345,7 @@ def recent_days(cfg, now, history_path):
         else:
             summary = f"Goal met {w['goal_days']} of {w['known_days']} days"
             if timed:
-                summary += f" · {round(sum(timed) / len(timed))} min a day"
+                summary += f" · {round(sum(timed) / len(timed))}\u00a0min a day"  # the number and unit wrap together
         kids.append({"key": kid["key"], "name": kid["name"], "title": w["title"], "summary": summary, "days": cells})
     starts = [first + datetime.timedelta(days=7 * n) for n in range(RECENT_WEEKS)]
     return {"weekdays": [week.WEEKDAYS[(first.weekday() + i) % 7][:2] for i in range(7)],
@@ -536,6 +553,7 @@ def recent(cfg, now, files):
     return {"date": now.date().isoformat(),
             "date_text": f"{week.WEEKDAYS[now.weekday()]}, {week.MONTHS[now.month - 1]} {now.day}",
             "required": cfg["required_lessons"],
+            "carry_max": (cfg.get("carry_over") or {}).get("max"),
             "kids": [{"key": k["key"], "name": k["name"]} for k in cfg["kids"]],
             "recent": recent_days(cfg, now, files.history),
             "xbox": last,
@@ -575,7 +593,7 @@ def build(port, *, files=FILES, config=kd.load_config, services=kd.Duolingo, clo
                         log.error(f"{files.state} isn't valid JSON ({err})")
                         return self._send(500, {"error": READ_ERROR})
                     now = clock(ZoneInfo(cfg["timezone"]))
-                    body = today(cfg, state, now, services(cfg), cache=files.cache)
+                    body = today(cfg, state, now, services(cfg), cache=files.cache, history_path=files.history)
                 return self._send(200, body)
             except Exception:
                 log.exception("request failed")

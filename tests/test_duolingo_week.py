@@ -1,4 +1,4 @@
-"""Tests for homeroom.duolingo_week: reading the history rows, a kid's week (days that met the goal, time by subject,
+"""Tests for homeroom.duolingo_week: reading the history rows, a kid's week (days that met the goal, carried lessons, time by subject,
 words and chess changes), the email (subject, headline, text, and HTML), and the send schedule. Synthetic data only;
 nothing touches the network.
 
@@ -145,6 +145,25 @@ class KidWeekTest(unittest.TestCase):
         self.assertEqual(dw.games_text(ann), "10: 0 wins, 10 losses, 0 draws")
         self.assertEqual(dw.games_text(dict(ann, games={"wins": 1, "losses": 1, "draws": 1})), "3: 1 win, 1 loss, 1 draw")
         self.assertEqual(dw.games_text(dict(ann, games={"wins": 0, "losses": 0, "draws": 0})), "none")
+
+
+class CarryWeekTest(unittest.TestCase):
+    CFG = dict(CFG, carry_over={"max": 4, "since": "2026-12-01"})
+
+    def test_goal_days_count_lessons_carried_in_from_before_the_week(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "history.jsonl"
+            # 7 on Dec 2, before the seven days kept ahead of the week (it starts Dec 12), then no row until the week
+            lines = [row("ann", 2, 7), row("ann", 12, 1), row("ann", 13, 8), row("ann", 14, 0), row("ann", 15, 3)]
+            path.write_text("".join(json.dumps(r) + "\n" for r in lines))
+            rows = dw.load_rows(path, WINDOW, self.CFG["carry_over"])
+        ann = dw.kid_week(CFG["kids"][0], rows["ann"], WINDOW, 4, self.CFG["carry_over"])
+        self.assertEqual([(d["carried"], d["met"]) for d in ann["days"][:4]], [(3, True), (0, True), (4, True), (0, False)])
+        self.assertEqual((ann["goal_days"], ann["known_days"], ann["lessons"]), (3, 4, 12))
+        _, text, html_ = dw.build_email(self.CFG, rows, WINDOW)
+        self.assertIn("    Sat  1, plus 3 carried over", section(text, "Ann"))
+        self.assertIn("    Sun  8", section(text, "Ann"))
+        self.assertEqual(html_.count(f"border:2px solid {PATH_GREEN}"), 3 + 4)
 
 
 class EmailTest(unittest.TestCase):
